@@ -1926,7 +1926,8 @@ function projectData(options={}){
   };
 }
 function projectBackupData(){
-  return projectData({includeImages:false,saveKind:'backup',externalImages:true});
+  // JSONファイル1つだけで同じ状態を復元できるよう、背景画像も埋め込む。
+  return projectData({includeImages:true,saveKind:'backup',externalImages:false});
 }
 function countProjectImages(data){
   if(!data||!Array.isArray(data.menus))return 0;
@@ -1948,28 +1949,63 @@ function projectImageFileList(data){
 function loadProjectData(data){
   if(!data||data.app!=='richmenu-plus'||!Array.isArray(data.menus)||!data.menus.length)throw new Error('リッチメニュープラスの保存データではありません。');
   restoringProject=true;
-  if(typeof data.autoSaveEnabled==='boolean')setProjectAutoSaveEnabled(data.autoSaveEnabled,{silent:true});
-  else syncProjectAutoSaveToggle();
-  if(data.channelAccessToken&&$('lineTokenInput')){
-    $('lineTokenInput').value=data.channelAccessToken;
-    localStorage.setItem(LINE_TOKEN_LOCAL_KEY,data.channelAccessToken);
-    sessionStorage.removeItem(LINE_TOKEN_SESSION_KEY);
-    if($('rememberLineToken'))$('rememberLineToken').checked=true;
-  }
-  if(Array.isArray(data.clients)){
-    setSavedClients(data.clients);
-    currentClientId=data.currentClientId||'';
+  try{
+    if(typeof data.autoSaveEnabled==='boolean')setProjectAutoSaveEnabled(data.autoSaveEnabled,{silent:true});
+    else syncProjectAutoSaveToggle();
+
+    if(Object.prototype.hasOwnProperty.call(data,'channelAccessToken')){
+      const token=String(data.channelAccessToken||'');
+      if($('lineTokenInput'))$('lineTokenInput').value=token;
+      if(token){
+        localStorage.setItem(LINE_TOKEN_LOCAL_KEY,token);
+        sessionStorage.removeItem(LINE_TOKEN_SESSION_KEY);
+      }else{
+        localStorage.removeItem(LINE_TOKEN_LOCAL_KEY);
+        sessionStorage.removeItem(LINE_TOKEN_SESSION_KEY);
+      }
+      if($('rememberLineToken'))$('rememberLineToken').checked=!!token;
+    }
+    if(Array.isArray(data.clients))setSavedClients(data.clients);
+    if(Object.prototype.hasOwnProperty.call(data,'currentClientId'))currentClientId=data.currentClientId||'';
     renderClientSelect();
+
+    if(Object.prototype.hasOwnProperty.call(data,'clientProjectName')&&$('clientProjectNameInput')){
+      $('clientProjectNameInput').value=String(data.clientProjectName||'');
+    }
+    if(Object.prototype.hasOwnProperty.call(data,'projectName')&&$('projectFileName')){
+      $('projectFileName').value=String(data.projectName||'');
+    }
+
+    const restoredMenus=data.menus.map((d,index)=>({
+      ...d,
+      id:d.id||uid('m'),
+      name:d.name||('メニュー'+(index+1)),
+      alias:d.alias||('menu-'+(index+1)),
+      chatBarText:typeof d.chatBarText==='string'?d.chatBarText:'メニュー',
+      size:d.size==='compact'?'compact':'large',
+      bgColor:d.bgColor||'#ffffff',
+      selected:d.selected!==false,
+      bgImage:null,
+      bgImageData:typeof d.bgImageData==='string'&&d.bgImageData?d.bgImageData:null,
+      areas:Array.isArray(d.areas)?d.areas:[],
+      users:Array.isArray(d.users)?d.users:[],
+      uploadStatus:d.uploadStatus||'new',
+      richMenuId:d.richMenuId||null,
+      isDefault:!!d.isDefault
+    }));
+    menus.length=0;
+    restoredMenus.forEach(m=>menus.push(m));
+    currentMenuId=(data.currentMenuId&&menus.some(m=>m.id===data.currentMenuId))?data.currentMenuId:menus[0].id;
+    selectedAreaId=null;expandedAreaIds.clear();history=[];historyIndex=-1;
+    renderMenuTabs();
+    loadCurrentMenu();
+    saveHistory();
+    updateRightPanelTitles();
+    if(typeof renderProjectClientListMenu==='function')renderProjectClientListMenu();
+    setTimeout(fitZoom,100);
+  }finally{
+    restoringProject=false;
   }
-  if(data.clientProjectName&&$('clientProjectNameInput'))$('clientProjectNameInput').value=data.clientProjectName;
-  if(data.projectName&&$('projectFileName'))$('projectFileName').value=data.projectName;
-  menus.length=0;
-  data.menus.forEach(d=>menus.push({...d,bgImage:null}));
-  currentMenuId=(data.currentMenuId&&menus.some(m=>m.id===data.currentMenuId))?data.currentMenuId:menus[0].id;
-  selectedAreaId=null;expandedAreaIds.clear();history=[];historyIndex=-1;
-  renderMenuTabs();loadCurrentMenu();saveHistory();setTimeout(fitZoom,100);
-  restoringProject=false;
-  
 }
 function safeFileName(name){return String(name||'リッチメニュー').replace(/[\/:*?"<>|]/g,'_').trim().slice(0,80)||'リッチメニュー'}
 function projectFileName(){
@@ -2771,10 +2807,10 @@ async function downloadProjectFile(){
     const data=projectBackupData();
     const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'});
     triggerDownload(blob,projectFileName());
-    const pngCount=await downloadProjectImageFiles(data);
     saveProjectToLocal(false);
     markProjectFileSaved();
-    const imageNote=pngCount?'（JSON＋PNG画像 '+pngCount+'枚）':'（JSONのみ・画像なし）';
+    const imageCount=countEmbeddedProjectImages(data);
+    const imageNote=imageCount?'（画像 '+imageCount+'枚をJSON内に保存）':'（画像なし）';
     updateProjectSaveStatus('バックアップ保存済み'+imageNote+' '+formatSaveTime(data.savedAt)+'｜保存先：'+currentClientProjectName(),'saved');
     showToast('バックアップ保存しました'+imageNote,'success');
   }catch(e){showToast('バックアップ保存失敗: '+e.message,'error')}
@@ -2853,25 +2889,38 @@ function finalizeReadProjectData(data,note){
   updateProjectSaveStatus('JSON読み込み済み'+(note||((imageCount?'（画像反映あり）':'（画像なし）')))+' '+formatSaveTime(new Date())+'｜保存先：'+currentClientProjectName(),'saved');
   showToast('JSONファイルを読み込みました'+(note||((imageCount?'（画像も反映）':'（画像なし）'))),'success');
 }
+let projectFileReadInProgress=false;
 function readProjectFile(file){
+  if(!file||projectFileReadInProgress)return;
+  projectFileReadInProgress=true;
   const reader=new FileReader();
   reader.onload=()=>{
     try{
       const data=JSON.parse(reader.result);
       if(!confirm('現在の編集中データを、読み込んだプロジェクトで置き換えますか？'))return;
       if(needsExternalProjectImages(data)){
+        // 旧版の「JSON＋別PNG」形式でも、メニューやエリア等は先に復元する。
+        finalizeReadProjectData(data,'（設定を復元・旧形式の画像は未反映）');
         pendingExternalProjectData=data;
         const list=projectImageFileList(data).map(x=>x.fileName).filter(Boolean);
-        showToast('続けてPNG画像ファイルを選択してください','success');
+        showToast('設定を復元しました。続けて旧形式のPNG画像を選択してください','success');
         const input=ensureProjectImageFileInput();
         input.title='必要な画像：'+list.join(', ');
         input.click();
         return;
       }
       finalizeReadProjectData(data);
-    }catch(e){showToast('読み込み失敗: '+e.message,'error')}
+    }catch(e){
+      const message=e instanceof SyntaxError?'JSONファイルの形式が正しくありません。':localizeErrorMessage(e&&e.message||e,'JSONファイルを復元できませんでした。');
+      showToast('読み込み失敗：'+message,'error');
+    }finally{
+      projectFileReadInProgress=false;
+    }
   };
-  reader.onerror=()=>showToast('ファイルを読み込めませんでした','error');
+  reader.onerror=()=>{
+    projectFileReadInProgress=false;
+    showToast('ファイルを読み込めませんでした','error');
+  };
   reader.readAsText(file);
 }
 
@@ -2886,7 +2935,17 @@ if($('btnLoadJsonProjectFile'))$('btnLoadJsonProjectFile').addEventListener('cli
   if(input)input.click();
   else showToast('JSONファイル読み込み用の入力欄が見つかりません','error');
 });
-if($('projectFileInput'))$('projectFileInput').addEventListener('change',e=>{if(e.target.files&&e.target.files[0])readProjectFile(e.target.files[0]);e.target.value='';});
+function bindProjectFileInput(input){
+  if(!input||input.dataset.projectImportBound==='1')return input;
+  input.dataset.projectImportBound='1';
+  input.addEventListener('change',e=>{
+    const file=e.target.files&&e.target.files[0];
+    e.target.value='';
+    if(file)readProjectFile(file);
+  });
+  return input;
+}
+bindProjectFileInput($('projectFileInput'));
 
 function initProject(){
   const raw=readLocalProjectRaw();
@@ -4547,16 +4606,16 @@ setTimeout(()=>{fitZoom();updateRightPanelTitles();renderAreaList();renderUserLi
           '<li>「現在のデフォルトrichMenuId確認」は、全員表示に設定されているリッチメニューIDを確認する時に使います。</li>'+
           '<li>「自分に個別リンク中のrichMenuId確認」は、確認用ユーザーIDに個別リンクされているリッチメニューIDを確認する時に使います。</li>'+
           '<li>個別リンク中のIDがある場合、そのユーザーにはデフォルトより個別リンク中のリッチメニューが優先表示されます。</li>'+
-          '<li>後から同じリッチメニューを再利用・停止・確認したい場合に必要になるため、バックアップ保存でJSONとPNGを残しておくと安全です。</li>'+
+          '<li>後から同じリッチメニューを再利用・停止・確認したい場合に必要になるため、画像も含むJSONをバックアップ保存しておくと安全です。</li>'+
         '</ol></div></details>'+ 
         '<details class="usage-accordion"><summary>⑦ Q＆A・トラブル対応</summary><div class="usage-section-body">'+
           '<details class="usage-qa"><summary>LINEに反映したのに表示されない</summary><div class="usage-qa-body"><ul><li>チャネルアクセストークンが正しいか確認します。</li><li>画像サイズがLarge/Compactの範囲に合っているか確認します。</li><li>LINEに反映後、全員表示したい場合はLINEに反映ボタンと自動全員表示設定を確認します。</li><li>特定のユーザーだけ表示が違う場合は、個別リンク中のリッチメニューIDを確認します。</li></ul></div></details>'+
           '<details class="usage-qa"><summary>LINE表示を停止したのに、まだ表示される</summary><div class="usage-qa-body"><ul><li>LINE表示を停止で外れるのは、全員表示の設定です。</li><li>個別リンクが残っているユーザーには、個別リンク中のリッチメニューが優先表示されます。</li><li>確認用ユーザーIDで個別リンク中のIDを確認し、必要なら個別リンク解除を行ってください。</li></ul></div></details>'+
           '<details class="usage-qa"><summary>リッチメニュー切替が動かない</summary><div class="usage-qa-body"><ul><li>切替先のエイリアスIDが設定されているか確認します。</li><li>エリア設定の「切替先エイリアス」と、切替先メニューのエイリアスIDが同じか確認します。</li><li>エイリアスIDを変更した場合は、切替元のエリア設定も更新してください。</li></ul></div></details>'+
-          '<details class="usage-qa"><summary>JSONを読み込んだのに画像が出ない</summary><div class="usage-qa-body"><ul><li>バックアップ保存はJSONとPNG画像を分けて保存します。</li><li>JSON読み込み後に、対応するPNG画像も選択してください。</li></ul></div></details>'+
+          '<details class="usage-qa"><summary>JSONを読み込んだのに画像が出ない</summary><div class="usage-qa-body"><ul><li>現在のバックアップJSONには画像も含まれ、JSONだけで同じ設定を復元できます。</li><li>旧版で保存したJSONは画像が別PNGのため、画面の案内に従って対応するPNGも選択してください。</li></ul></div></details>'+
           '<details class="usage-qa"><summary>URLボタンが開かない</summary><div class="usage-qa-body"><ul><li>アクションタイプがURLになっているか確認します。</li><li>URLは https:// から入力してください。</li><li>エリア範囲が小さ過ぎないか、他のエリアと重なっていないか確認してください。</li></ul></div></details>'+
-          '<details class="usage-qa"><summary>クライアントに渡した後、編集内容を反映したい</summary><div class="usage-qa-body"><ul><li>クライアント側で通常版を開き、JSONとPNGを読み込みます。</li><li>チャネルアクセストークンが入っている状態でLINEに反映します。</li><li>全員に表示したい場合は、LINE反映後に全員表示される設定になっているか確認してください。</li></ul></div></details>'+
-          '<details class="usage-qa"><summary>操作ミスが心配な時</summary><div class="usage-qa-body"><ul><li>LINEに反映する前に、バックアップ保存でJSONとPNGを残してください。</li><li>LINE表示を停止しても、リッチメニュー本体は削除されません。</li><li>完全に消したい場合だけ、LINE Developers側のリッチメニュー削除を検討してください。</li></ul></div></details>'+
+          '<details class="usage-qa"><summary>クライアントに渡した後、編集内容を反映したい</summary><div class="usage-qa-body"><ul><li>クライアント側で通常版を開き、保存したJSONを読み込みます。</li><li>チャネルアクセストークンが入っている状態でLINEに反映します。</li><li>全員に表示したい場合は、LINE反映後に全員表示される設定になっているか確認してください。</li></ul></div></details>'+
+          '<details class="usage-qa"><summary>操作ミスが心配な時</summary><div class="usage-qa-body"><ul><li>LINEに反映する前に、画像を含むJSONをバックアップ保存してください。</li><li>LINE表示を停止しても、リッチメニュー本体は削除されません。</li><li>完全に消したい場合だけ、LINE Developers側のリッチメニュー削除を検討してください。</li></ul></div></details>'+
         '</div></details>'+ 
         '<details class="usage-accordion"><summary>⑧ 利用・更新について</summary><div class="usage-section-body"><p>本ツールは、できる限り継続して更新・改善を行います。ただし、LINE公式アカウントや外部サービスの仕様変更により、予告なく一部機能の修正・停止が必要になる場合があります。その場合は、代替手段や運用方法をご案内します。</p></div></details>'+ 
         '<details class="usage-accordion"><summary>⑨ クラウド管理</summary><div class="usage-section-body"><ol>'+
@@ -7364,7 +7423,8 @@ function loadProject(req) {
       input.style.display='none';
       document.body.appendChild(input);
     }
-    if(input.dataset.jsonLoadFixBound!=='1'){
+    if(input.dataset.projectImportBound!=='1'){
+      input.dataset.projectImportBound='1';
       input.dataset.jsonLoadFixBound='1';
       input.addEventListener('change',function(e){
         var file=e.target.files&&e.target.files[0];
@@ -7584,7 +7644,8 @@ function loadProject(req) {
       input.style.display='none';
       document.body.appendChild(input);
     }
-    if(input.dataset.v694JsonBound!=='1'){
+    if(input.dataset.projectImportBound!=='1'){
+      input.dataset.projectImportBound='1';
       input.dataset.v694JsonBound='1';
       input.addEventListener('change',function(e){
         var file=e.target.files&&e.target.files[0];
@@ -8283,7 +8344,8 @@ function loadProject(req) {
       input.style.display='none';
       document.body.appendChild(input);
     }
-    if(input.dataset.v696Bound!=='1'){
+    if(input.dataset.projectImportBound!=='1'){
+      input.dataset.projectImportBound='1';
       input.dataset.v696Bound='1';
       input.addEventListener('change',function(e){
         var file=e.target.files&&e.target.files[0];
