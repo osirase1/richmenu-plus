@@ -1,8 +1,8 @@
 {
-  "name": "richmenu-plus-master-cloud",
+  "name": "richmenu-plus-master",
   "version": "6.9.8-security-reliability",
   "private": true,
-  "description": "RichMenu Plus master cloud edition v6.9.8 with secured cloud save, LINE validation, unsaved-change protection, and retained 3-tab save manager.",
+  "description": "RichMenu Plus master v6.9.8 with local and JSON saves, per-client management, LINE validation, and unsaved-change protection.",
   "engines": {
     "node": ">=18"
   },

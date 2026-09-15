@@ -1,13 +1,8 @@
 const { requireAppAuth, sendJson } = require('./_auth');
-const { readJsonBody, getLineToken } = require('./_line');
+const { readJsonBody, getLineToken, assertLineApi } = require('./_line');
 
 async function linkUser(userId, richMenuId, token) {
-  const response = await fetch(`https://api.line.me/v2/bot/user/${encodeURIComponent(userId)}/richmenu/${encodeURIComponent(richMenuId)}`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  const text = await response.text();
-  if (!response.ok) throw new Error(text || `LINE API error: ${response.status}`);
+  await assertLineApi(`/v2/bot/user/${encodeURIComponent(userId)}/richmenu/${encodeURIComponent(richMenuId)}`, 'POST', token);
 }
 
 module.exports = async function handler(req, res) {

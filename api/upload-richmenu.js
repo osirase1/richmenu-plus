@@ -1,21 +1,36 @@
 const { requireAppAuth, sendJson } = require('./_auth');
-const { readJsonBody, getLineToken, assertLineApi } = require('./_line');
+const { readJsonBody, getLineToken, assertLineApi, lineErrorMessage } = require('./_line');
 const MAX_IMAGE_BYTES = 1024 * 1024;
 
 async function uploadRichMenuImage(richMenuId, imageBuffer, contentType, token) {
-  const response = await fetch(`https://api-data.line.me/v2/bot/richmenu/${encodeURIComponent(richMenuId)}/content`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': contentType,
-    },
-    body: imageBuffer,
-  });
-  const text = await response.text();
+  let response;
+  try {
+    response = await fetch(`https://api-data.line.me/v2/bot/richmenu/${encodeURIComponent(richMenuId)}/content`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': contentType,
+      },
+      body: imageBuffer,
+    });
+  } catch (error) {
+    const translated = new Error(lineErrorMessage(error && error.message, 502, 'LINEへ画像を送信できませんでした。'));
+    translated.statusCode = 502;
+    throw translated;
+  }
+  let text = '';
+  try { text = await response.text(); }
+  catch (_) {
+    const translated = new Error('LINEから画像送信結果を読み取れませんでした。もう一度お試しください。');
+    translated.statusCode = 502;
+    throw translated;
+  }
   if (!response.ok) {
     let data;
     try { data = JSON.parse(text); } catch (_) { data = { message: text }; }
-    throw new Error(data.message || text || `LINE image upload error: ${response.status}`);
+    const translated = new Error(lineErrorMessage(data.message || text, response.status, 'LINEへの画像送信に失敗しました。'));
+    translated.statusCode = response.status;
+    throw translated;
   }
 }
 
@@ -106,6 +121,6 @@ module.exports = async function handler(req, res) {
       try { await assertLineApi(`/v2/bot/richmenu/${encodeURIComponent(createdRichMenuId)}`, 'DELETE', getLineToken(req)); }
       catch (_) {}
     }
-    return sendJson(res, 500, { ok: false, error: error.message || 'アップロードに失敗しました。' });
+    return sendJson(res, error.statusCode || 500, { ok: false, error: error.message || 'アップロードに失敗しました。' });
   }
 };

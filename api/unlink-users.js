@@ -1,13 +1,8 @@
 const { requireAppAuth, sendJson } = require('./_auth');
-const { readJsonBody, getLineToken } = require('./_line');
+const { readJsonBody, getLineToken, assertLineApi } = require('./_line');
 
 async function unlinkUser(userId, token) {
-  const response = await fetch(`https://api.line.me/v2/bot/user/${encodeURIComponent(userId)}/richmenu`, {
-    method: 'DELETE',
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  const text = await response.text();
-  if (!response.ok) throw new Error(text || `LINE API error: ${response.status}`);
+  await assertLineApi(`/v2/bot/user/${encodeURIComponent(userId)}/richmenu`, 'DELETE', token);
 }
 
 module.exports = async function handler(req, res) {

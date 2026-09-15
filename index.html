@@ -329,7 +329,36 @@ const $=id=>document.getElementById(id);
 
 function uid(p='a'){return p+'_'+Math.random().toString(36).substr(2,9)}
 function escapeHtml(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-function showToast(msg,type=''){const t=$('toast');t.textContent=msg;t.className='toast show '+type;setTimeout(()=>t.className='toast',2200)}
+function localizeErrorMessage(value,fallback='処理に失敗しました。もう一度お試しください。'){
+  const raw=String(value&&value.message?value.message:(value||'')).trim();
+  if(!raw)return fallback;
+  const lower=raw.toLowerCase();
+  if(lower.includes('failed to fetch')||lower.includes('fetch failed')||lower.includes('networkerror')||lower.includes('network request failed')||lower.includes('load failed')||lower.includes('econnrefused')||lower.includes('econnreset')||lower.includes('enotfound')){
+    return 'サーバーへ接続できませんでした。インターネット接続とVercelの公開状態を確認して、もう一度お試しください。';
+  }
+  if(lower.includes('aborterror')||lower.includes('aborted')||lower.includes('timed out')||lower.includes('timeout')){
+    return '通信がタイムアウトしました。しばらく待ってから、もう一度お試しください。';
+  }
+  if(lower.includes('unauthorized')||lower.includes('authentication failed')||lower.includes('invalid access token')||lower.includes('invalid token')){
+    return 'チャネルアクセストークンが正しくありません。LINE Developersで確認して貼り直してください。';
+  }
+  if(lower.includes('too many requests')||lower.includes('rate limit')){
+    return 'LINE APIの利用回数が上限に達しています。時間を置いてから、もう一度お試しください。';
+  }
+  if(lower.includes('unexpected token')||lower.includes('invalid json')){
+    return 'サーバーから正しい形式の応答を受け取れませんでした。Vercelのデプロイ状態を確認してください。';
+  }
+  // 既に日本語の説明が含まれる場合は、その内容を維持する。
+  if(/[ぁ-んァ-ヶ一-龠々ー]/.test(raw))return raw.replace(/Failed to fetch|fetch failed/gi,'サーバーへ接続できませんでした');
+  return fallback;
+}
+function showToast(msg,type=''){
+  const t=$('toast');
+  const display=type==='error'?localizeErrorMessage(msg):String(msg||'');
+  t.textContent=display;
+  t.className='toast show '+type;
+  setTimeout(()=>t.className='toast',2200);
+}
 function setHeaderStatus(msg,type=''){
   // ヘッダー名の下には状態表示を出さない。
 }
@@ -1465,7 +1494,21 @@ function formatRichMenuStatus(data,mode){
 }
 
 
+function appApiHttpError(status){
+  if(status===400)return '送信内容に誤りがあります。入力内容を確認してください。';
+  if(status===401)return '認証に失敗しました。チャネルアクセストークンを確認してください。';
+  if(status===403)return 'この操作を実行する権限がありません。LINEチャネルの設定を確認してください。';
+  if(status===404||status===405||status===501)return 'LINE連携APIがこの公開先に配置されていません。apiフォルダを含むプロジェクト一式をVercelへ再デプロイしてください。';
+  if(status===408||status===504)return '通信がタイムアウトしました。しばらく待ってから、もう一度お試しください。';
+  if(status===413)return '送信データが大きすぎます。画像サイズを小さくしてください。';
+  if(status===429)return 'LINE APIの利用回数が上限に達しています。時間を置いてから、もう一度お試しください。';
+  if(status>=500)return 'サーバーでエラーが発生しました。Vercelの稼働状況を確認して、もう一度お試しください。';
+  return 'LINE連携処理に失敗しました。入力内容と公開状態を確認してください。';
+}
 async function appApi(path,payload){
+  if(location.protocol==='file:'){
+    throw new Error('HTMLファイルを直接開いているため、LINE連携APIへ接続できません。Vercelで公開したURLから開いてください。');
+  }
   const headers={'Content-Type':'application/json'};
   const lineToken=getLineToken();
   if(lineToken){
@@ -1476,11 +1519,33 @@ async function appApi(path,payload){
     }
     headers['x-line-token']=lineToken;
   }
-  const res=await fetch('/api/'+path,{method:'POST',headers,body:JSON.stringify(payload||{})});
+  const controller=new AbortController();
+  const timeoutId=setTimeout(()=>controller.abort(),35000);
+  let res;
+  try{
+    res=await fetch('/api/'+path,{method:'POST',headers,body:JSON.stringify(payload||{}),signal:controller.signal});
+  }catch(error){
+    if(error&&error.name==='AbortError'){
+      throw new Error('通信がタイムアウトしました。しばらく待ってから、もう一度お試しください。');
+    }
+    if(typeof navigator!=='undefined'&&navigator.onLine===false){
+      throw new Error('インターネットに接続されていません。接続を確認して、もう一度お試しください。');
+    }
+    throw new Error(localizeErrorMessage(error,'LINE連携APIへ接続できませんでした。Vercelの公開状態を確認して、もう一度お試しください。'));
+  }finally{
+    clearTimeout(timeoutId);
+  }
   let data={};
-  const text=await res.text();
-  try{data=text?JSON.parse(text):{};}catch(_){data={ok:false,error:text||'APIの応答を読み取れませんでした。'};}
-  if(!res.ok||!data.ok)throw new Error(data.error||('APIエラー: '+res.status));
+  let text='';
+  try{text=await res.text();}
+  catch(_){throw new Error('サーバーからの応答を読み取れませんでした。もう一度お試しください。');}
+  try{data=text?JSON.parse(text):{};}
+  catch(_){
+    throw new Error(res.ok?'サーバーから正しい形式の応答を受け取れませんでした。Vercelのデプロイ状態を確認してください。':appApiHttpError(res.status));
+  }
+  if(!res.ok||!data.ok){
+    throw new Error(localizeErrorMessage(data.error||data.message,appApiHttpError(res.status)));
+  }
   return data;
 }
 function requireLineTokenInput(){
@@ -1594,7 +1659,7 @@ function bindLineButton(id,handler){
     e.stopImmediatePropagation();
     try{await handler();}
     catch(error){
-      const msg=(error&&error.message)||'LINE連携処理に失敗しました。';
+      const msg=localizeErrorMessage(error,'LINE連携処理に失敗しました。入力内容を確認して、もう一度お試しください。');
       setApiResult('❌ '+escapeHtml(msg),'error');
       showToast(msg,'error');
     }
@@ -1805,7 +1870,6 @@ function projectData(options={}){
   const saveKind=options.saveKind||'browser';
   const externalImages=!!options.externalImages;
   const token=getLineToken();
-  const cloudAppsScriptUrl=(document.getElementById('cloudSaveEndpointInput')&&document.getElementById('cloudSaveEndpointInput').value.trim())||(localStorage.getItem('richmenu_plus_cloud_apps_script_url_v1')||'');
   const projectName=($('projectFileName')&&$('projectFileName').value.trim())||(currentMenu()?.name)||'リッチメニュー';
   const clientProjectName=currentClientProjectName();
   const baseName=safeFileName(projectName);
@@ -1856,7 +1920,6 @@ function projectData(options={}){
     appMode,
     currentClientId,
     channelAccessToken:token,
-    cloudAppsScriptUrl,
     clients:getSavedClients(),
     currentMenuId,
     menus:exportedMenus
@@ -1892,11 +1955,6 @@ function loadProjectData(data){
     localStorage.setItem(LINE_TOKEN_LOCAL_KEY,data.channelAccessToken);
     sessionStorage.removeItem(LINE_TOKEN_SESSION_KEY);
     if($('rememberLineToken'))$('rememberLineToken').checked=true;
-  }
-  const cloudAppsScriptUrl=data.cloudAppsScriptUrl||data.appsScriptUrl||data.cloudSaveEndpoint||'';
-  if(cloudAppsScriptUrl){
-    try{localStorage.setItem('richmenu_plus_cloud_apps_script_url_v1',cloudAppsScriptUrl);}catch(e){}
-    if($('cloudSaveEndpointInput'))$('cloudSaveEndpointInput').value=cloudAppsScriptUrl;
   }
   if(Array.isArray(data.clients)){
     setSavedClients(data.clients);
@@ -2119,7 +2177,7 @@ function confirmClientBrowserDelete(name){
         '<div class="client-delete-confirm-head"><strong id="clientDeleteConfirmTitle">ブラウザ保存を削除しますか？</strong></div>'+
         '<div class="client-delete-confirm-body">'+
           '<p class="client-delete-confirm-message" id="clientDeleteConfirmMessage"></p>'+
-          '<div class="client-delete-confirm-note">削除されるのは、このブラウザ内に保存されているクライアント管理データです。クラウド保存、Google Drive、LINE公式側に反映済みのリッチメニューは削除されません。</div>'+
+          '<div class="client-delete-confirm-note">削除されるのは、このブラウザ内に保存されているクライアント管理データです。JSONバックアップとLINE公式側に反映済みのリッチメニューは削除されません。</div>'+
           '<div class="client-delete-confirm-actions">'+
             '<button type="button" class="btn btn-danger" id="clientDeleteYesBtn">はい、削除する</button>'+
             '<button type="button" class="btn" id="clientDeleteNoBtn">いいえ</button>'+
@@ -2428,18 +2486,18 @@ function renderProjectClientListMenu(){
   drawer.className='client-manager-drawer';
   const head=document.createElement('div');
   head.className='client-manager-head';
-  head.innerHTML='<div><strong>保存管理（クライアント管理）</strong><span>クライアント別の作業データを開く・名前変更・削除できます</span></div>';
+  head.innerHTML='<div><strong>クライアントごとの変更・管理</strong><span>クライアント別の作業データを開く・名前変更・削除できます</span></div>';
   const closeBtn=document.createElement('button');
   closeBtn.type='button';
   closeBtn.className='client-manager-close';
   closeBtn.textContent='×';
-  closeBtn.setAttribute('aria-label','保存管理を閉じる');
+  closeBtn.setAttribute('aria-label','クライアント管理を閉じる');
   closeBtn.addEventListener('click',closeProjectClientMenu);
   head.appendChild(closeBtn);
   drawer.appendChild(head);
   const body=document.createElement('div');
   body.className='client-manager-body';
-  body.dataset.managerView=getSavedMasterCardView();
+  body.dataset.managerView='browser';
   const actions=document.createElement('div');
   actions.className='client-manager-actions';
   const newProjectBtn=document.createElement('button');
@@ -2461,11 +2519,9 @@ function renderProjectClientListMenu(){
   actions.appendChild(newProjectBtn);
   actions.appendChild(search);
   body.appendChild(actions);
-  body.appendChild(createMasterCardQuickZone());
-  body.appendChild(createMasterCardViewSwitch());
   const note=document.createElement('div');
   note.className='client-manager-note';
-  note.textContent='上の表示切替で、よく使う操作・クラウド設定・ブラウザ保存を切り替えます。通常版ではこの管理カードごと削除する想定です。';
+  note.textContent='クライアントごとに、このPCへ保存した作業データを開く・名前変更・削除できます。';
   body.appendChild(note);
   const listBox=document.createElement('div');
   listBox.className='client-manager-list';
@@ -2522,18 +2578,23 @@ function renderProjectClientListMenu(){
   };
   search.addEventListener('input',drawList);
   drawList();
-  if(window.ensureCloudSaveUi)window.ensureCloudSaveUi();
-  setTimeout(()=>setMasterCardView(getSavedMasterCardView()),0);
 }
 function ensureProjectDeploymentLinks(grid){
   if(!grid)return null;
   let box=$('projectDeploymentLinks');
-  if(!box){
-    box=document.createElement('div');
+  if(!box || box.tagName!=='DETAILS'){
+    const oldBox=box;
+    box=document.createElement('details');
     box.id='projectDeploymentLinks';
     box.className='project-deploy-links';
+    if(oldBox&&oldBox.parentElement)oldBox.replaceWith(box);
   }
   box.innerHTML='';
+  const summary=document.createElement('summary');
+  summary.className='project-deploy-summary';
+  summary.textContent='Vercel / GitHub情報を確認';
+  const content=document.createElement('div');
+  content.className='project-deploy-content';
   const account=document.createElement('div');
   account.className='project-deploy-account';
   account.textContent='Vercel / GitHub：osirase.osirase@gmail.comで設定';
@@ -2550,7 +2611,8 @@ function ensureProjectDeploymentLinks(grid){
   github.rel='noopener';
   github.textContent='GitHub：https://github.com';
   row.append(vercel,github);
-  box.append(account,row);
+  content.append(account,row);
+  box.append(summary,content);
   return box;
 }
 
@@ -2597,7 +2659,7 @@ function setupProjectClientMenu(meta){
     details.insertBefore(managementSummary,details.firstChild);
   }
   managementSummary.className='project-client-management-summary';
-  managementSummary.textContent='保存管理（クライアント管理）を開く';
+  managementSummary.textContent='クライアントごとの変更・管理を開く';
   let panel=$('projectClientMenuPanel');
   if(!panel){
     panel=document.createElement('div');
@@ -2630,6 +2692,7 @@ function setupProjectClientMenu(meta){
     details.dataset.clientMenuReady='1';
     details.addEventListener('toggle',()=>{
       const open=details.open;
+      if(open&&deployLinks)deployLinks.open=false;
       if(open)renderProjectClientListMenu();
       panel.classList.toggle('open',open);
       panel.setAttribute('aria-hidden',open?'false':'true');
@@ -2641,6 +2704,12 @@ function setupProjectClientMenu(meta){
     });
     panel.addEventListener('click',e=>e.stopPropagation());
     document.addEventListener('keydown',e=>{if(e.key==='Escape')closeProjectClientMenu();});
+  }
+  if(deployLinks&&deployLinks.dataset.deployToggleReady!=='1'){
+    deployLinks.dataset.deployToggleReady='1';
+    deployLinks.addEventListener('toggle',()=>{
+      if(deployLinks.open)closeProjectClientMenu();
+    });
   }
   renderProjectClientListMenu();
 }
@@ -3448,6 +3517,13 @@ setTimeout(()=>{fitZoom();updateRightPanelTitles();renderAreaList();renderUserLi
   .project-deploy-account{display:block!important;max-width:100%!important;font-weight:900!important;margin-bottom:2px!important;color:#374151!important;overflow:hidden!important;text-overflow:ellipsis!important;white-space:nowrap!important;}
   .project-deploy-link-row{display:grid!important;width:100%!important;max-width:100%!important;grid-template-columns:repeat(2,minmax(0,1fr))!important;gap:4px!important;align-items:center!important;min-width:0!important;}
   .project-deploy-link-row a{display:block!important;min-width:0!important;max-width:100%!important;color:var(--brand-dark)!important;text-decoration:underline!important;font-weight:800!important;overflow:hidden!important;text-overflow:ellipsis!important;white-space:nowrap!important;}
+  .project-deploy-links{position:relative!important;padding:0!important;overflow:visible!important;}
+  .project-deploy-summary{list-style:none!important;min-height:32px!important;display:flex!important;align-items:center!important;gap:8px!important;padding:0 10px!important;cursor:pointer!important;user-select:none!important;font-size:11.5px!important;font-weight:900!important;color:#334155!important;background:#f8fafc!important;border-radius:8px!important;}
+  .project-deploy-summary::-webkit-details-marker{display:none!important;}
+  .project-deploy-summary::before{content:'▶';font-size:9px;color:var(--brand-dark);transition:transform .15s ease;}
+  .project-deploy-links[open]>.project-deploy-summary::before{transform:rotate(90deg);}
+  .project-deploy-content{display:none!important;position:absolute!important;left:0!important;right:0!important;top:calc(100% + 4px)!important;z-index:2100!important;gap:5px!important;padding:9px 10px!important;border:1px solid var(--line-soft)!important;border-radius:8px!important;background:#fff!important;box-shadow:var(--shadow)!important;}
+  .project-deploy-links[open]>.project-deploy-content{display:grid!important;}
   .project-meta-card .form-group{display:block!important;margin:0!important;min-width:0!important;}
   .project-meta-card label{display:block!important;font-size:12px!important;font-weight:900!important;margin:0 0 4px!important;color:#374151!important;}
   .project-meta-card input{height:36px!important;min-height:36px!important;width:100%!important;border:1px solid #d7dee7!important;border-radius:5px!important;background:#fff!important;padding:7px 10px!important;font-size:13px!important;line-height:1.35!important;}
@@ -4563,6 +4639,12 @@ setTimeout(()=>{fitZoom();updateRightPanelTitles();renderAreaList();renderUserLi
           '</ul>'+
         '</div></details>'+ 
       '</div>';
+    // 廃止したクラウド保存とApps Scriptの案内は、使い方メニューにも表示しない。
+    panel.querySelectorAll('.usage-accordion').forEach(function(section){
+      var summary=section.querySelector(':scope > summary');
+      var label=(summary&&summary.textContent)||'';
+      if(label.indexOf('クラウド管理')!==-1||label.indexOf('Apps Script設定手順')!==-1)section.remove();
+    });
     guide.appendChild(backdrop);
     guide.appendChild(panel);
     guide.appendChild(btn);
@@ -5778,10 +5860,16 @@ function loadProject(req) {
     if(typeof updateMasterCardQuickStatus==='function')setTimeout(updateMasterCardQuickStatus,0);
     const copy=$('btnCopyCloudScript'); if(copy)copy.addEventListener('click',copyScriptCode);
   }
-  function start(){ensureCloudSaveUi();setTimeout(ensureCloudSaveUi,150);setTimeout(ensureCloudSaveUi,600);}
-  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start);
-  else start();
-  window.ensureCloudSaveUi=ensureCloudSaveUi;
+  // クラウド保存機能は廃止。過去データとの互換用コードは残すが、UIと処理は起動しない。
+  function removeCloudSaveUi(){
+    const details=$('cloudSaveDetails');
+    if(details)details.remove();
+    const title=$('masterCloudSectionTitle');
+    if(title)title.remove();
+  }
+  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',removeCloudSaveUi);
+  else removeCloudSaveUi();
+  window.ensureCloudSaveUi=removeCloudSaveUi;
 })();
 </script>
 
@@ -6044,7 +6132,7 @@ function loadProject(req) {
   .local-recovery-item{border:1px solid var(--line-soft);border-radius:8px;background:#f8fafc;padding:8px;display:grid;gap:7px;}
   .local-recovery-title{font-size:12px;font-weight:900;color:#111827;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
   .local-recovery-meta{font-size:11px;font-weight:800;color:#64748b;line-height:1.45;}
-  .local-recovery-buttons{display:grid;grid-template-columns:1fr 1fr;gap:7px;}
+  .local-recovery-buttons{display:grid;grid-template-columns:1fr;gap:7px;}
   @media(max-width:760px){.local-recovery-actions,.local-recovery-buttons{grid-template-columns:1fr;}}
 </style>
 <script id="localSaveRecoveryPatchScript">
@@ -6115,16 +6203,6 @@ function loadProject(req) {
     toast('ブラウザ保存から復旧しました','success');
     return true;
   }
-  function migrateLocalSave(key){
-    if(!loadLocalSave(key))return;
-    setTimeout(function(){
-      var urlInput=byId('cloudSaveEndpointInput');
-      if(!urlInput||!urlInput.value.trim()){toast('Apps Script URLを設定してからクラウド保存してください','error');return;}
-      var btn=byId('btnCloudSave');
-      if(btn){btn.click();toast('クラウド保存を開始しました','success');}
-      else toast('クラウド保存ボタンが見つかりません','error');
-    },700);
-  }
   function renderList(){
     var list=byId('localRecoveryList');if(!list)return;
     var saves=collectLocalSaves();
@@ -6136,31 +6214,30 @@ function loadProject(req) {
       return '<div class="local-recovery-item" data-key="'+String(item.key).replace(/&/g,'&amp;').replace(/"/g,'&quot;')+'">'+
         '<div class="local-recovery-title">'+String(item.name||'ブラウザ保存データ').replace(/&/g,'&amp;').replace(/</g,'&lt;')+'</div>'+ 
         '<div class="local-recovery-meta">'+fmt(item.savedAt)+'｜メニュー '+item.menus+'件｜画像 '+item.images+'件｜'+item.source+'</div>'+ 
-        '<div class="local-recovery-buttons"><button type="button" class="primary" data-act="open" data-i="'+idx+'">開く</button><button type="button" data-act="cloud" data-i="'+idx+'">クラウドへ移行</button></div>'+ 
+        '<div class="local-recovery-buttons"><button type="button" class="primary" data-act="open" data-i="'+idx+'">開く</button></div>'+ 
       '</div>';
     }).join('');
     list.querySelectorAll('button[data-act]').forEach(function(btn){
       btn.addEventListener('click',function(e){
         e.preventDefault();e.stopPropagation();
         var item=saves[parseInt(btn.getAttribute('data-i'),10)];if(!item)return;
-        if(btn.getAttribute('data-act')==='open')loadLocalSave(item.key);
-        else migrateLocalSave(item.key);
+        loadLocalSave(item.key);
       });
     });
   }
   function ensureUi(){
-    var cloudBody=document.querySelector('#cloudSaveDetails .cloud-save-body')||document.querySelector('#projectClientMenuPanel .client-manager-body')||document.querySelector('.project-meta-card .project-meta-grid');
-    if(!cloudBody||byId('localSaveRecoveryBox'))return;
+    var clientBody=document.querySelector('#projectClientMenuPanel .client-manager-body');
+    if(!clientBody||byId('localSaveRecoveryBox'))return;
     var details=document.createElement('details');
     details.id='localSaveRecoveryBox';
     details.className='local-recovery-box';
-    details.innerHTML='<summary>🛟 昨日のお手軽保存を復旧・クラウド移行</summary>'+ 
+    details.innerHTML='<summary>🛟 以前の「このPCに保存」を復旧</summary>'+ 
       '<div class="local-recovery-body">'+
-        '<div class="local-recovery-note">クラウド保存を追加しても、昨日のお手軽保存は自動ではクラウドに移りません。ここから同じURL内のブラウザ保存を開くか、クラウドへ移行できます。</div>'+ 
+        '<div class="local-recovery-note">同じURLのブラウザ内に残っている保存データを探して開けます。</div>'+ 
         '<div class="local-recovery-actions"><button type="button" id="btnLocalRecoveryRefresh" class="primary">保存データを探す</button><button type="button" id="btnLocalRecoveryOpenLatest">最新を開く</button></div>'+ 
         '<div id="localRecoveryList" class="local-recovery-list"></div>'+ 
       '</div>';
-    cloudBody.appendChild(details);
+    clientBody.appendChild(details);
     var refresh=byId('btnLocalRecoveryRefresh');if(refresh)refresh.addEventListener('click',function(e){e.preventDefault();renderList();});
     var latest=byId('btnLocalRecoveryOpenLatest');if(latest)latest.addEventListener('click',function(e){e.preventDefault();var saves=collectLocalSaves();if(!saves.length){renderList();return;}loadLocalSave(saves[0].key);});
     details.addEventListener('toggle',function(){if(details.open)renderList();});
@@ -6185,9 +6262,9 @@ function loadProject(req) {
 
 
 <style id="masterManagerModalPatchStyle">
-/* v6.8 preview: 保存管理は小さい管理カード内に押し込まず、大きいモーダルで表示 */
+/* クライアント管理は管理カード内の折りたたみで表示 */
 .project-client-management-area[open] > .project-client-menu-panel.client-manager-panel{
-  display:none!important;
+  display:block!important;
 }
 .project-client-management-area[open]{
   border:1px solid rgba(6,199,85,.35)!important;
@@ -6711,26 +6788,18 @@ function loadProject(req) {
   function wireSummary(){
     const area=qs('.project-client-management-area');
     const summary=qs('.project-client-management-summary');
-    if(!area||!summary||summary.dataset.modalBound)return;
-    summary.dataset.modalBound='1';
-    summary.innerHTML='▼ 保存管理を開く';
-    summary.addEventListener('click',function(e){
-      e.preventDefault();
-      e.stopPropagation();
-      openModal();
-      return false;
-    },true);
+    if(!area||!summary)return;
+    summary.textContent='クライアントごとの変更・管理を開く';
   }
   function start(){
-    if(typeof window.ensureCloudSaveUi==='function')window.ensureCloudSaveUi();
     wireSummary();
-    buildModal();
-    setTimeout(()=>{wireSummary();syncAll();},200);
-    setTimeout(()=>{wireSummary();syncAll();},800);
   }
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start);
   else start();
-  window.openMasterSaveModal=openModal;
+  window.openMasterSaveModal=function(){
+    const area=qs('.project-client-management-area');
+    if(area){area.open=true;area.scrollIntoView({block:'nearest'});}
+  };
 })();
 </script>
 

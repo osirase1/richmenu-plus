@@ -1,5 +1,5 @@
 const { requireAppAuth, sendJson } = require('./_auth');
-const { getLineToken, requestLineApi } = require('./_line');
+const { getLineToken, requestLineApi, lineErrorMessage } = require('./_line');
 
 module.exports = async function handler(req, res) {
   if (req.method !== 'POST') {
@@ -16,8 +16,8 @@ module.exports = async function handler(req, res) {
       return sendJson(res, 200, { ok: true, cleared: false, message: 'Messaging APIで設定されたデフォルトリッチメニューはありません。' });
     }
 
-    const message = (result.data && result.data.message) || result.text || `LINE API error: ${result.status}`;
-    return sendJson(res, result.status, { ok: false, error: message });
+    const message = (result.data && result.data.message) || result.text;
+    return sendJson(res, result.status, { ok: false, error: lineErrorMessage(message, result.status, 'デフォルト解除に失敗しました。') });
   } catch (error) {
     return sendJson(res, error.statusCode || 500, { ok: false, error: error.message || 'デフォルト解除に失敗しました。' });
   }
