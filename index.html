@@ -1315,42 +1315,55 @@ function buildAction(act){
   if(act.type==='richmenuswitch')return{type:'richmenuswitch',richMenuAliasId:act.value,data:'switch='+act.value};
   return{type:'postback',data:'noop'}
 }
-function validateRichMenuForLine(m){
+function getLineAreaPlan(menu){
+  const included=[];
+  const skipped=[];
+  const areas=Array.isArray(menu?.areas)?menu.areas:[];
+  areas.forEach((area,index)=>{
+    const label=String(area.label||'').trim()||'エリア'+(index+1);
+    const action=getAreaAction(area);
+    const target=action.type||action.value?included:skipped;
+    target.push({area,label,action});
+  });
+  return {included,skipped};
+}
+function validateRichMenuForLine(m,areas){
   if(!m)throw new Error('メニューがありません。');
   const name=String(m.name||'').trim();
   const chatBarText=String(m.chatBarText||'').trim();
   const alias=String(m.alias||'').trim();
-  const areas=Array.isArray(m.areas)?m.areas:[];
   const size=m.size==='compact'?{w:2500,h:843}:{w:2500,h:1686};
   if(!name)throw new Error('メニュー名を入力してください。');
   if([...name].length>300)throw new Error('メニュー名は300文字以内にしてください。');
   if(!chatBarText)throw new Error('チャットバーテキストを入力してください。');
   if([...chatBarText].length>14)throw new Error('チャットバーテキストは14文字以内にしてください。');
-  if(areas.length<1)throw new Error('LINEに反映するには、タップエリアを1つ以上作成してください。');
-  if(areas.length>20)throw new Error('タップエリアは20個以内にしてください。');
+  if(areas.length<1)throw new Error('LINEに反映するには、アクションを設定したエリアが1つ以上必要です。');
+  if(areas.length>20)throw new Error('LINEに反映するエリアは20個以内にしてください。');
   if(alias && !/^[a-z0-9_-]{1,32}$/i.test(alias))throw new Error('エイリアスIDは32文字以内の半角英数字・_・-で入力してください。');
-  areas.forEach((a,index)=>{
-    const label=String(a.label||'').trim()||'エリア'+(index+1);
-    const x=Math.round(Number(a.x)), y=Math.round(Number(a.y)), w=Math.round(Number(a.w)), h=Math.round(Number(a.h));
+  areas.forEach(({area,label,action})=>{
+    const x=Math.round(Number(area.x)), y=Math.round(Number(area.y)), w=Math.round(Number(area.w)), h=Math.round(Number(area.h));
     if(!Number.isFinite(x)||!Number.isFinite(y)||!Number.isFinite(w)||!Number.isFinite(h)||x<0||y<0||w<=0||h<=0||x+w>size.w||y+h>size.h){
       throw new Error(label+'の範囲がキャンバス外です。位置・幅・高さを確認してください。');
     }
-    const {type,value}=getAreaAction(a);
+    const {type,value}=action;
     if(!type)throw new Error(label+'のアクションを設定してください。');
     if(!['uri','message','postback','richmenuswitch'].includes(type))throw new Error(label+'のアクション種類が正しくありません。');
     if(!value)throw new Error(label+'のアクション内容を入力してください。');
     if(type==='richmenuswitch' && !/^[a-z0-9_-]{1,32}$/i.test(value))throw new Error(label+'の切替先エイリアスIDは32文字以内の半角英数字・_・-で入力してください。');
   });
 }
-function buildRichMenuJson(m){
-  validateRichMenuForLine(m);
+function buildRichMenuJson(m,plan=getLineAreaPlan(m)){
+  validateRichMenuForLine(m,plan.included);
   const{w,h}=m.size==='compact'?{w:2500,h:843}:{w:2500,h:1686};
   return{
     size:{width:w,height:h},
     selected:m.selected!==false,
     name:String(m.name||'').trim(),
     chatBarText:String(m.chatBarText||'').trim()||'メニュー',
-    areas:m.areas.map(a=>({bounds:{x:Math.round(a.x),y:Math.round(a.y),width:Math.round(a.w),height:Math.round(a.h)},action:buildAction(getAreaAction(a))}))
+    areas:plan.included.map(({area,action})=>({
+      bounds:{x:Math.round(area.x),y:Math.round(area.y),width:Math.round(area.w),height:Math.round(area.h)},
+      action:buildAction(action)
+    }))
   }
 }
 
@@ -1610,7 +1623,8 @@ function requireCurrentMenuForLine(){
 }
 async function uploadCurrentMenuToLine(){
   const m=requireCurrentMenuForLine();
-  const richMenu=buildRichMenuJson(m);
+  const plan=getLineAreaPlan(m);
+  const richMenu=buildRichMenuJson(m,plan);
   requireLineTokenInput();
   setApiResult('LINEに反映中です...');
   const image=makeUploadImageDataUrl(m);
@@ -1624,13 +1638,15 @@ async function uploadCurrentMenuToLine(){
   m.richMenuId=data.richMenuId;
   m.uploadStatus='uploaded';
   updateUploadBadge();
+  const summary='アクション設定済み '+richMenu.areas.length+'件を反映しました。'+
+    (plan.skipped.length?' 未設定 '+plan.skipped.length+'件は編集データに残しました。':'');
   if($('autoSetDefault')&&$('autoSetDefault').checked){
     await appApi('set-default-richmenu',{richMenuId:m.richMenuId});
     m.isDefault=true;
-    setApiResult('✅ LINEに反映し、全員表示に設定しました。<br>richMenuId: <code>'+escapeHtml(m.richMenuId)+'</code>','success');
+    setApiResult('✅ LINEに反映し、全員表示に設定しました。<br>'+summary+'<br>richMenuId: <code>'+escapeHtml(m.richMenuId)+'</code>','success');
   }else{
     m.isDefault=false;
-    setApiResult('✅ LINEに反映しました。<br>richMenuId: <code>'+escapeHtml(m.richMenuId)+'</code>','success');
+    setApiResult('✅ LINEに反映しました。<br>'+summary+'<br>richMenuId: <code>'+escapeHtml(m.richMenuId)+'</code>','success');
   }
   if(typeof markProjectFileDirty==='function')markProjectFileDirty();
   if(typeof saveProjectToLocal==='function')saveProjectToLocal(false);
@@ -6290,8 +6306,8 @@ function loadProject(req) {
   function getConfirmSnapshot(){
     var menu=(typeof currentMenu==='function')?currentMenu():null;
     var size=(typeof getCanvasSize==='function')?getCanvasSize():{w:2500,h:1686};
-    var areas=menu&&Array.isArray(menu.areas)?menu.areas:[];
-    var missingActions=areas.filter(function(area){var action=getAreaAction(area);return !action.type||!action.value;}).length;
+    var plan=getLineAreaPlan(menu);
+    var unfinished=plan.included.filter(function(item){return !item.action.type||!item.action.value;});
     var token=(typeof getLineToken==='function')?getLineToken():((byId('lineTokenInput')&&byId('lineTokenInput').value)||'');
     var clientInput=byId('clientProjectNameInput');
     var fileInput=byId('projectFileName');
@@ -6302,8 +6318,9 @@ function loadProject(req) {
       menu:text(menu&&menu.name,'未設定'),
       size:size.w+' × '+size.h+' px',
       image:menu&&menu.bgImageData?'設定済み':'未設定',
-      areas:areas.length+'個',
-      missing:missingActions+'個',
+      areas:plan.included.length-unfinished.length,
+      skipped:plan.skipped.map(function(item){return item.label;}),
+      unfinished:unfinished.map(function(item){return item.label;}),
       token:maskToken(token),
       auto:auto&&auto.checked?'ON（反映後に全員表示）':'OFF（反映のみ）',
       richMenuId:menu&&menu.richMenuId?menu.richMenuId:'未取得'
@@ -6320,10 +6337,9 @@ function loadProject(req) {
       '<div class="line-reflect-confirm-modal" role="dialog" aria-modal="true" aria-labelledby="lineReflectConfirmTitle">'+
         '<div class="line-reflect-confirm-head"><strong id="lineReflectConfirmTitle">LINEに反映する前の最終確認</strong><button type="button" class="line-reflect-confirm-close" id="lineReflectConfirmClose" aria-label="閉じる">×</button></div>'+ 
         '<div class="line-reflect-confirm-body">'+
-          '<div class="line-reflect-confirm-note">この内容でLINE公式アカウントへ反映します。クライアント・トークン・未設定アクションを確認してから実行してください。</div>'+ 
+          '<div class="line-reflect-confirm-note">アクションを設定したエリアだけLINEに反映します。未設定のエリアは編集データに残ります。</div>'+ 
           '<div class="line-reflect-confirm-grid" id="lineReflectConfirmGrid"></div>'+ 
           '<ul class="line-reflect-confirm-list">'+
-            '<li>未設定アクションがあるエリアは、タップしても意図した動作にならない可能性があります。</li>'+ 
             '<li>個別リンク中のユーザーには、全員表示より個別リンク中のリッチメニューが優先されます。</li>'+ 
             '<li>不安な場合は、先にバックアップ保存を行ってください。</li>'+ 
           '</ul>'+ 
@@ -6346,8 +6362,9 @@ function loadProject(req) {
       ['反映するメニュー名',snapshot.menu,snapshot.menu==='未設定'?'warning':''],
       ['画像サイズ',snapshot.size,''],
       ['背景画像',snapshot.image,snapshot.image==='未設定'?'warning':''],
-      ['エリア数',snapshot.areas,''],
-      ['未設定アクション',snapshot.missing,snapshot.missing!=='0個'?'danger':''],
+      ['LINEに反映するエリア',snapshot.areas+'件',snapshot.areas?'':'danger'],
+      ['未設定のため反映しないエリア',snapshot.skipped.length?snapshot.skipped.join('、'):'なし',snapshot.skipped.length?'warning':''],
+      ['アクションの入力が途中のエリア',snapshot.unfinished.length?snapshot.unfinished.join('、'):'なし',snapshot.unfinished.length?'danger':''],
       ['チャネルアクセストークン',snapshot.token,snapshot.token==='未入力'?'danger':''],
       ['全員表示設定',snapshot.auto,''],
       ['現在のrichMenuId',snapshot.richMenuId,snapshot.richMenuId==='未取得'?'warning':'']
