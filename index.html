@@ -317,7 +317,7 @@ const menus=[];
 let currentMenuId=null,selectedAreaId=null,ctxTargetId=null;
 let expandedAreaIds=new Set();
 let history=[],historyIndex=-1;
-let mode='idle',drawStart=null,drawCurrent=null,dragOffset=null,resizeHandle=null,dragOriginal=null,dragMoveState=null;
+let mode='idle',drawStart=null,drawCurrent=null,dragOffset=null,resizeHandle=null,dragOriginal=null,canvasPointerId=null;
 let suppressRender=false;
 let zoom=0.26;
 
@@ -408,6 +408,42 @@ function createMenu(name){
   menus.push(m);currentMenuId=m.id;
   renderMenuTabs();loadCurrentMenu();saveHistory()
 }
+function duplicateCurrentMenu(){
+  const original=currentMenu();
+  if(!original)return;
+  const base=String(original.alias||'menu').trim().replace(/[^a-z0-9_-]/gi,'-')||'menu';
+  const aliases=new Set(menus.map(menu=>String(menu.alias||'').trim().toLowerCase()));
+  let alias;
+  let copyNumber=1;
+  do{
+    const suffix=copyNumber===1?'-copy':'-copy-'+copyNumber;
+    alias=base.slice(0,32-suffix.length)+suffix;
+    copyNumber++;
+  }while(aliases.has(alias.toLowerCase()));
+
+  const {bgImage,...editable}=original;
+  const copy=structuredClone(editable);
+  Object.assign(copy,{
+    id:uid('m'),
+    name:[...original.name].slice(0,295).join('')+'（コピー）',
+    alias,
+    bgImage:bgImage||null,
+    richMenuId:null,
+    uploadStatus:'new',
+    isDefault:false,
+    individualLinkHistory:[]
+  });
+  copy.areas.forEach(area=>{area.id=uid('a');});
+  copy.users.forEach(user=>{user.id=uid('u');});
+  menus.splice(menus.indexOf(original)+1,0,copy);
+  currentMenuId=copy.id;
+  selectedAreaId=null;
+  expandedAreaIds.clear();
+  renderMenuTabs();
+  loadCurrentMenu();
+  saveHistory();
+  showToast('メニューを複製しました','success');
+}
 function deleteMenu(id){
   if(menus.length<=1){showToast('最低1つは必要です','error');return}
   if(!confirmDanger('このメニューを削除します。削除すると元に戻せません。実行しますか？'))return;
@@ -418,6 +454,13 @@ function deleteMenu(id){
 }
 function renderMenuTabs(){
   const tabs=$('menuTabs');tabs.innerHTML='';
+  const duplicate=document.createElement('button');
+  duplicate.type='button';
+  duplicate.className='menu-add menu-duplicate';
+  duplicate.textContent='メニュー複製';
+  duplicate.title='表示中のメニューの画像・エリア・設定をコピーします';
+  duplicate.addEventListener('click',duplicateCurrentMenu);
+  tabs.appendChild(duplicate);
   menus.forEach(m=>{
     const el=document.createElement('div');
     el.className='menu-tab'+(m.id===currentMenuId?' active':'');
@@ -445,9 +488,14 @@ function loadCurrentMenu(){
   suppressRender=false;
   applyCanvasSize();
   if(m.bgImageData&&!m.bgImage){
+    const source=m.bgImageData;
     const img=new Image();
-    img.onload=()=>{m.bgImage=img;updateOverlay();render()};
-    img.src=m.bgImageData
+    img.onload=()=>{
+      if(m.bgImageData!==source)return;
+      m.bgImage=img;
+      if(currentMenu()===m){updateOverlay();render();}
+    };
+    img.src=source
   }else{
     updateOverlay();render()
   }
@@ -515,19 +563,36 @@ function markModified(){
 
 const overlay=$('uploadOverlay');
 const fileInput=$('fileInput');
+const imageDropZone=canvas.closest('.canvas-wrap');
+const imageLoads=new WeakMap();
 overlay.addEventListener('click',()=>fileInput.click());
-overlay.addEventListener('dragover',e=>{e.preventDefault();overlay.classList.add('dragover')});
-overlay.addEventListener('dragleave',()=>overlay.classList.remove('dragover'));
-overlay.addEventListener('drop',e=>{
-  e.preventDefault();overlay.classList.remove('dragover');
-  if(e.dataTransfer.files[0])loadImage(e.dataTransfer.files[0])
+imageDropZone.addEventListener('dragover',event=>{
+  if(!Array.from(event.dataTransfer?.types||[]).includes('Files'))return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect='copy';
+  imageDropZone.classList.add('image-drop-active');
 });
-fileInput.addEventListener('change',e=>{if(e.target.files[0])loadImage(e.target.files[0])});
+imageDropZone.addEventListener('dragleave',event=>{
+  if(!imageDropZone.contains(event.relatedTarget))imageDropZone.classList.remove('image-drop-active');
+});
+imageDropZone.addEventListener('drop',event=>{
+  imageDropZone.classList.remove('image-drop-active');
+  const file=event.dataTransfer?.files[0];
+  if(!file)return;
+  event.preventDefault();
+  loadImage(file);
+});
+fileInput.addEventListener('change',event=>{
+  const file=event.target.files[0];
+  event.target.value='';
+  if(file)loadImage(file);
+});
 $('btnChangeImage').addEventListener('click',()=>fileInput.click());
 $('btnRemoveImage').addEventListener('click',()=>{
   const m=currentMenu();
   if(!m.bgImage&&!m.bgImageData){showToast('画像がありません','error');return}
   if(!confirmDanger('背景画像を削除します。実行しますか？'))return;
+  imageLoads.delete(m);
   m.bgImage=null;m.bgImageData=null;
   markModified();updateOverlay();render();saveHistory();
   showToast('画像を削除しました')
@@ -544,34 +609,46 @@ function validateImageFile(file,img){
   return errors;
 }
 function loadImage(file){
-  clearHeaderStatus();
+  const menu=currentMenu();
+  if(!menu)return;
   const reader=new FileReader();
-  reader.onload=ev=>{
-    const img=new Image();
-    img.onload=()=>{
-      const errors=validateImageFile(file,img);
-      if(errors.length){
-        const msg='画像エラー：'+errors.join(' / ');
-        setHeaderStatus(msg,'error');
-        showToast(msg,'error');
-        return;
-      }
-      const{w,h}=getCanvasSize();
-      if(img.width!==w||img.height!==h){
-        setHeaderStatus(`注意：${img.width}×${img.height}です。LINE条件は満たしていますが、現在のキャンバス推奨は${w}×${h}です。`);
-        showToast(`⚠️ ${img.width}×${img.height} (推奨 ${w}×${h})`,'error')
-      }else{
-        clearHeaderStatus();
-        showToast('画像を読み込みました','success')
-      }
-      const m=currentMenu();
-      m.bgImage=img;m.bgImageData=ev.target.result;
-      markModified();updateOverlay();render();saveHistory()
-    };
-    img.onerror=()=>{const msg='画像を読み込めませんでした。JPEGまたはPNGを使用してください。';setHeaderStatus(msg,'error');showToast(msg,'error')};
-    img.src=ev.target.result
+  imageLoads.set(menu,reader);
+  const isCurrentRequest=()=>imageLoads.get(menu)===reader&&menus.includes(menu);
+  const reportError=message=>{
+    if(!isCurrentRequest())return;
+    setHeaderStatus(message,'error');
+    showToast(message,'error');
   };
-  reader.readAsDataURL(file)
+  clearHeaderStatus();
+  reader.onload=()=>{
+    const image=new Image();
+    image.onload=()=>{
+      if(!isCurrentRequest())return;
+      const errors=validateImageFile(file,image);
+      if(errors.length){reportError('画像エラー：'+errors.join(' / '));return;}
+      const width=2500;
+      const height=menu.size==='compact'?843:1686;
+      const replacing=!!menu.bgImageData;
+      menu.bgImage=image;
+      menu.bgImageData=reader.result;
+      if(menu.uploadStatus==='uploaded')menu.uploadStatus='modified';
+      if(currentMenu()===menu){
+        updateUploadBadge();
+        updateOverlay();
+        render();
+      }
+      saveHistory();
+      const success=replacing?'背景画像を差し替えました':'画像を読み込みました';
+      if(image.width!==width||image.height!==height){
+        setHeaderStatus(success+'。推奨サイズは '+width+'×'+height+' です。');
+        showToast(success+'（推奨 '+width+'×'+height+'）','success');
+      }else showToast(success,'success');
+    };
+    image.onerror=()=>reportError('画像を読み込めませんでした。JPEGまたはPNGを使用してください。');
+    image.src=reader.result;
+  };
+  reader.onerror=()=>reportError('画像ファイルを読み込めませんでした。');
+  reader.readAsDataURL(file);
 }
 
 function bindInput(id,key,opts={}){
@@ -611,12 +688,12 @@ function renderAreaList(){
   const box=$('areaListContainer');
   const m=currentMenu();
   if(!m||m.areas.length===0){
-    box.innerHTML='<div class="area-empty-help">エリアなし<br><small>キャンバスでドラッグ、または「＋ エリアを追加」から作成できます。</small></div>';
+    box.innerHTML='<div class="area-empty-help">エリアなし<br><small>画像や設定はこのまま保存できます。エリアを作るには、キャンバスをドラッグするか「＋ エリアを追加」を押します。</small></div>';
     return
   }
   box.innerHTML='';
   m.areas.forEach(a=>{
-    if(!a.action)a.action={type:'',value:''};
+    normalizeAreaAction(a);
     if(!a.label)a.label='エリア';
     const card=document.createElement('div');
     card.dataset.areaId=a.id;
@@ -624,7 +701,15 @@ function renderAreaList(){
     card.style.borderLeftColor=a.color;
     const header=document.createElement('div');
     header.className='area-header';
-    header.innerHTML=`<div class="area-header-left"><span class="toggle-icon">▶</span><span class="status-dot ${a.action&&a.action.type?'on':'off'}"></span><strong>${escapeHtml(a.label)}</strong><span class="meta-text">${a.w}×${a.h}</span></div><span class="meta-text">${a.action&&a.action.type?a.action.type:'未設定'}</span>`;
+    header.innerHTML=`<div class="area-header-left"><span class="toggle-icon">▶</span><span class="status-dot"></span><strong>${escapeHtml(a.label)}</strong><span class="meta-text">${a.w}×${a.h}</span></div><span class="meta-text" data-action-status></span>`;
+    const updateActionStatus=()=>{
+      const state=getAreaAction(a);
+      const ready=!!state.type&&!!state.value;
+      header.querySelector('.status-dot').classList.toggle('on',ready);
+      header.querySelector('.status-dot').classList.toggle('off',!ready);
+      header.querySelector('[data-action-status]').textContent=ready?state.type:(state.type?'内容未入力':'未設定');
+    };
+    updateActionStatus();
     header.addEventListener('click',()=>{
       const wasExpanded=expandedAreaIds.has(a.id);
       if(wasExpanded)expandedAreaIds.delete(a.id);
@@ -642,10 +727,18 @@ function renderAreaList(){
     body.className='area-body';
     body.innerHTML=`<div class="form-group"><label>ラベル</label><input type="text" data-f="label" value="${escapeHtml(a.label)}"></div><div class="form-row"><div class="form-group"><label>X</label><input type="number" data-f="x" value="${a.x}"></div><div class="form-group"><label>Y</label><input type="number" data-f="y" value="${a.y}"></div></div><div class="form-row"><div class="form-group"><label>幅</label><input type="number" data-f="w" value="${a.w}"></div><div class="form-group"><label>高さ</label><input type="number" data-f="h" value="${a.h}"></div></div><div class="form-group"><label>アクションタイプ</label><select data-f="actType"><option value="">なし</option><option value="uri" ${a.action.type==='uri'?'selected':''}>URI (URL)</option><option value="message" ${a.action.type==='message'?'selected':''}>メッセージ</option><option value="postback" ${a.action.type==='postback'?'selected':''}>Postback</option><option value="richmenuswitch" ${a.action.type==='richmenuswitch'?'selected':''}>リッチメニュー切替</option></select></div><div class="form-group" style="${a.action.type?'':'display:none;'}"><label>${getActionLabel(a.action.type)}</label>${renderActionValue(a)}</div><button class="btn btn-danger btn-sm btn-block" data-act="delete">🗑 エリアを削除</button>`;
     body.querySelectorAll('input, select, textarea').forEach(input=>{
+      if(input.dataset.f==='actValue'){
+        input.addEventListener('input',()=>{
+          a.action.value=input.value;
+          updateActionStatus();
+          markModified();
+          markProjectFileDirty();
+        });
+      }
       input.addEventListener('change',()=>{
         const f=input.dataset.f;if(!f)return;
         if(f==='actType'){a.action.type=input.value;a.action.value='';renderAreaList()}
-        else if(f==='actValue'){a.action.value=input.value}
+        else if(f==='actValue'){a.action.value=input.value;updateActionStatus();}
         else if(['x','y','w','h'].includes(f)){
           const newVal=parseInt(input.value)||0;
           const test={x:a.x,y:a.y,w:a.w,h:a.h};
@@ -682,8 +775,11 @@ function getActionLabel(type){return{uri:'URL',message:'メッセージ',postbac
 function renderActionValue(a){
   const type=a.action.type;
   if(type==='richmenuswitch'){
-    const opts=menus.filter(m=>m.id!==currentMenuId).map(m=>`<option value="${escapeHtml(m.alias)}" ${a.action.value===m.alias?'selected':''}>${escapeHtml(m.name)} (${escapeHtml(m.alias)})</option>`).join('');
-    return`<select data-f="actValue"><option value="">選択...</option>${opts}</select>`
+    const targets=menus.filter(menu=>menu.id!==currentMenuId);
+    const opts=targets.map(menu=>`<option value="${escapeHtml(menu.alias)}" ${a.action.value===menu.alias?'selected':''}>${escapeHtml(menu.name)} (${escapeHtml(menu.alias)})</option>`).join('');
+    const saved=a.action.value&&!targets.some(menu=>menu.alias===a.action.value)
+      ?`<option value="${escapeHtml(a.action.value)}" selected>${escapeHtml(a.action.value)}（保存済み）</option>`:'';
+    return`<select data-f="actValue"><option value="">選択...</option>${saved}${opts}</select>`
   }
   if(type==='uri')return`<input type="url" data-f="actValue" value="${escapeHtml(a.action.value)}" placeholder="https://...">`;
   if(type)return`<textarea data-f="actValue" rows="2">${escapeHtml(a.action.value)}</textarea>`;
@@ -933,118 +1029,38 @@ function conflictsWithOthers(r,excludeId){
 function intervalsOverlapStrict(a1,a2,b1,b2){
   return a1<b2 && b1<a2
 }
-function resolveTightAreaMove(area,nx,ny){
+function resolveAreaMove(area,x,y){
   const m=currentMenu();
-  if(!m)return {x:nx,y:ny,w:area.w,h:area.h};
-
-  // エリア移動は「ぶつかったら止まる」を優先します。
-  // 障害物に当たったあと、マウスを横・斜めへ押し込んでも境界沿いに滑らないよう、
-  // 最後に安全だった位置と、ぶつかった方向を保持します。
-  const makeRect=(x,y)=>({
+  const target={
     x:Math.max(0,Math.min(canvas.width-area.w,Math.round(x))),
-    y:Math.max(0,Math.min(canvas.height-area.h,Math.round(y))),
-    w:area.w,
-    h:area.h
-  });
-  const collides=rect=>conflictsWithOthers(rect,area.id);
-
-  if(!dragMoveState || dragMoveState.areaId!==area.id){
-    dragMoveState={
-      areaId:area.id,
-      lastSafe:makeRect(area.x,area.y),
-      blocked:false,
-      blockVector:null
-    };
-  }
-
-  const currentSafe=makeRect(dragMoveState.lastSafe.x,dragMoveState.lastSafe.y);
-  const target=makeRect(nx,ny);
-
-  if(collides(currentSafe)){
-    dragMoveState.lastSafe=makeRect(area.x,area.y);
-    dragMoveState.blocked=true;
-    dragMoveState.blockVector=null;
-    return dragMoveState.lastSafe;
-  }
-
-  const rectAt=(from,to,t)=>makeRect(
-    from.x+(to.x-from.x)*t,
-    from.y+(to.y-from.y)*t
-  );
-  const movementVector=(from,to)=>({dx:to.x-from.x,dy:to.y-from.y});
-  const rememberBlock=(from,to)=>{
-    const v=movementVector(from,to);
-    if(v.dx!==0||v.dy!==0)dragMoveState.blockVector=v;
-    dragMoveState.blocked=true;
+    y:Math.max(0,Math.min(canvas.height-area.h,Math.round(y)))
   };
-  const isStillPushingIntoBlock=(from,to)=>{
-    if(!dragMoveState.blocked||!dragMoveState.blockVector)return false;
-    const v=movementVector(from,to);
-    if(v.dx===0&&v.dy===0)return true;
-    const b=dragMoveState.blockVector;
-    // ぶつかった方向と同じ向き、または横方向に押し込んでいる間は固定します。
-    // 一度、反対方向へ戻した時だけブロックを解除します。
-    return (v.dx*b.dx + v.dy*b.dy) >= 0;
-  };
-  const findFirstCollision=(from,to)=>{
-    const dx=to.x-from.x;
-    const dy=to.y-from.y;
-    const distance=Math.max(Math.abs(dx),Math.abs(dy));
-    if(distance<1)return null;
-    const steps=Math.max(1,Math.ceil(distance/3));
-    let prevT=0;
-    for(let i=1;i<=steps;i++){
-      const t=i/steps;
-      const test=rectAt(from,to,t);
-      if(collides(test))return {safeT:prevT,hitT:t};
-      prevT=t;
+  const result={x:area.x,y:area.y,w:area.w,h:area.h};
+  const moveAlong=(axis,cross,length,crossLength)=>{
+    let stop=target[axis];
+    const start=result[axis];
+    if(stop===start)return;
+    for(const other of m.areas){
+      if(other.id===area.id||!intervalsOverlapStrict(result[cross],result[cross]+result[crossLength],
+        other[cross],other[cross]+other[crossLength]))continue;
+      const leading=start+result[length];
+      if(stop>start&&leading<=other[axis]){
+        stop=Math.min(stop,other[axis]-result[length]);
+      }else if(stop<start&&start>=other[axis]+other[length]){
+        stop=Math.max(stop,other[axis]+other[length]);
+      }
     }
-    return null;
+    const candidate={...result,[axis]:stop};
+    if(!conflictsWithOthers(candidate,area.id))result[axis]=stop;
   };
-  const safeBoundaryBeforeHit=(from,to,range)=>{
-    let lo=range.safeT;
-    let hi=range.hitT;
-    for(let i=0;i<26;i++){
-      const mid=(lo+hi)/2;
-      const test=rectAt(from,to,mid);
-      if(collides(test))hi=mid;
-      else lo=mid;
-    }
-    for(let i=0;i<=12;i++){
-      const t=Math.max(0,lo-(i/Math.max(1,Math.max(Math.abs(to.x-from.x),Math.abs(to.y-from.y))*3)));
-      const safe=rectAt(from,to,t);
-      if(!collides(safe))return safe;
-    }
-    return from;
-  };
-
-  if(isStillPushingIntoBlock(currentSafe,target))return currentSafe;
-  if(dragMoveState.blocked){
-    // 反対方向に戻したので、再び通常判定に戻します。
-    dragMoveState.blocked=false;
-    dragMoveState.blockVector=null;
+  if(Math.abs(target.x-area.x)>=Math.abs(target.y-area.y)){
+    moveAlong('x','y','w','h');
+    moveAlong('y','x','h','w');
+  }else{
+    moveAlong('y','x','h','w');
+    moveAlong('x','y','w','h');
   }
-
-  if(collides(target)){
-    const hit=findFirstCollision(currentSafe,target);
-    const safe=hit?safeBoundaryBeforeHit(currentSafe,target,hit):currentSafe;
-    dragMoveState.lastSafe=safe;
-    rememberBlock(safe,target);
-    return safe;
-  }
-
-  const hit=findFirstCollision(currentSafe,target);
-  if(hit){
-    const safe=safeBoundaryBeforeHit(currentSafe,target,hit);
-    dragMoveState.lastSafe=safe;
-    rememberBlock(safe,target);
-    return safe;
-  }
-
-  dragMoveState.lastSafe=target;
-  dragMoveState.blocked=false;
-  dragMoveState.blockVector=null;
-  return target;
+  return result;
 }
 function clampDrawRect(start,p){
   const m=currentMenu();
@@ -1070,10 +1086,12 @@ function clampDrawRect(start,p){
   return{x:px,y:py}
 }
 
-canvas.addEventListener('mousedown',e=>{
-  if(e.button!==0)return;
+canvas.addEventListener('pointerdown',e=>{
+  if(e.button!==0||canvasPointerId!==null)return;
   const p=getCanvasPos(e);
   const m=currentMenu();if(!m)return;
+  canvasPointerId=e.pointerId;
+  canvas.setPointerCapture(e.pointerId);
   hideCtxMenu();
   if(selectedAreaId){
     const sel=m.areas.find(a=>a.id===selectedAreaId);
@@ -1087,7 +1105,6 @@ canvas.addEventListener('mousedown',e=>{
     selectedAreaId=a.id;mode='dragging';
     dragOffset={x:p.x-a.x,y:p.y-a.y};
     dragOriginal={...a};
-    dragMoveState={areaId:a.id,lastSafe:{x:a.x,y:a.y,w:a.w,h:a.h},blocked:false,blockVector:null};
     renderAreaList();render()
   }else{
     selectedAreaId=null;mode='drawing';
@@ -1095,7 +1112,8 @@ canvas.addEventListener('mousedown',e=>{
     renderAreaList();render()
   }
 });
-canvas.addEventListener('mousemove',e=>{
+canvas.addEventListener('pointermove',e=>{
+  if(canvasPointerId!==null&&e.pointerId!==canvasPointerId)return;
   const p=getCanvasPos(e);
   const m=currentMenu();if(!m)return;
   if(mode==='drawing'){
@@ -1104,9 +1122,7 @@ canvas.addEventListener('mousemove',e=>{
   }else if(mode==='dragging'){
     const a=m.areas.find(x=>x.id===selectedAreaId);
     if(a){
-      const nx=Math.max(0,Math.min(canvas.width-a.w,Math.round(p.x-dragOffset.x)));
-      const ny=Math.max(0,Math.min(canvas.height-a.h,Math.round(p.y-dragOffset.y)));
-      const next=resolveTightAreaMove(a,nx,ny);
+      const next=resolveAreaMove(a,p.x-dragOffset.x,p.y-dragOffset.y);
       a.x=next.x;a.y=next.y;render()
     }
   }else if(mode==='resizing'){
@@ -1156,16 +1172,30 @@ function finalizeMouseUp(){
       markModified();saveHistory();renderAreaList()
     }
   }else if(mode==='dragging'||mode==='resizing'){
-    if(dragOriginal)saveHistory();
+    const area=m?.areas.find(item=>item.id===selectedAreaId);
+    if(area&&dragOriginal&&['x','y','w','h'].some(key=>area[key]!==dragOriginal[key])){
+      markModified();
+      saveHistory();
+    }
     renderAreaList()
   }
   mode='idle';
-  drawStart=drawCurrent=dragOffset=resizeHandle=dragOriginal=dragMoveState=null;
+  drawStart=drawCurrent=dragOffset=resizeHandle=dragOriginal=null;
   render()
 }
-canvas.addEventListener('mouseup',e=>{if(e.button===0)finalizeMouseUp()});
-window.addEventListener('mouseup',e=>{
-  if(e.button===0&&(mode==='drawing'||mode==='dragging'||mode==='resizing'))finalizeMouseUp()
+function endCanvasPointer(event){
+  if(canvasPointerId===null||event.pointerId!==canvasPointerId)return;
+  const pointerId=canvasPointerId;
+  canvasPointerId=null;
+  if(event.type!=='pointerup'&&mode==='drawing')drawCurrent=null;
+  finalizeMouseUp();
+  if(canvas.hasPointerCapture(pointerId))canvas.releasePointerCapture(pointerId);
+}
+canvas.addEventListener('pointerup',endCanvasPointer);
+canvas.addEventListener('pointercancel',endCanvasPointer);
+canvas.addEventListener('lostpointercapture',endCanvasPointer);
+window.addEventListener('blur',()=>{
+  if(canvasPointerId!==null)endCanvasPointer({pointerId:canvasPointerId,type:'blur'});
 });
 canvas.addEventListener('contextmenu',e=>{
   e.preventDefault();
@@ -1259,6 +1289,24 @@ document.addEventListener('keydown',e=>{
 });
 
 
+const areaActionFields={uri:'uri',message:'text',postback:'data',richmenuswitch:'richMenuAliasId'};
+function getAreaAction(area){
+  const action=area?.action||{};
+  const sourceType=[action.type,area?.actionType,typeof action==='string'?action:'']
+    .find(value=>String(value??'').trim());
+  const type=String(sourceType??'').trim().toLowerCase();
+  const actionType=type==='url'?'uri':type;
+  const direct=Object.hasOwn(areaActionFields,actionType)?areaActionFields[actionType]:'';
+  const value=[action.value,direct?action[direct]:null,area?.actionValue]
+    .find(candidate=>String(candidate??'').trim());
+  return {type:actionType,value:String(value??'').trim()};
+}
+function normalizeAreaAction(area){
+  area.action=getAreaAction(area);
+  delete area.actionType;
+  delete area.actionValue;
+  return area;
+}
 function buildAction(act){
   if(!act.type)return{type:'postback',data:'noop'};
   if(act.type==='uri')return{type:'uri',uri:act.value};
@@ -1278,18 +1326,16 @@ function validateRichMenuForLine(m){
   if([...name].length>300)throw new Error('メニュー名は300文字以内にしてください。');
   if(!chatBarText)throw new Error('チャットバーテキストを入力してください。');
   if([...chatBarText].length>14)throw new Error('チャットバーテキストは14文字以内にしてください。');
-  if(areas.length<1)throw new Error('タップエリアを1つ以上作成してください。');
+  if(areas.length<1)throw new Error('LINEに反映するには、タップエリアを1つ以上作成してください。');
   if(areas.length>20)throw new Error('タップエリアは20個以内にしてください。');
   if(alias && !/^[a-z0-9_-]{1,32}$/i.test(alias))throw new Error('エイリアスIDは32文字以内の半角英数字・_・-で入力してください。');
   areas.forEach((a,index)=>{
-    const label='エリア'+(index+1);
+    const label=String(a.label||'').trim()||'エリア'+(index+1);
     const x=Math.round(Number(a.x)), y=Math.round(Number(a.y)), w=Math.round(Number(a.w)), h=Math.round(Number(a.h));
     if(!Number.isFinite(x)||!Number.isFinite(y)||!Number.isFinite(w)||!Number.isFinite(h)||x<0||y<0||w<=0||h<=0||x+w>size.w||y+h>size.h){
       throw new Error(label+'の範囲がキャンバス外です。位置・幅・高さを確認してください。');
     }
-    const act=a.action||{};
-    const type=String(act.type||'').trim();
-    const value=String(act.value||'').trim();
+    const {type,value}=getAreaAction(a);
     if(!type)throw new Error(label+'のアクションを設定してください。');
     if(!['uri','message','postback','richmenuswitch'].includes(type))throw new Error(label+'のアクション種類が正しくありません。');
     if(!value)throw new Error(label+'のアクション内容を入力してください。');
@@ -1304,7 +1350,7 @@ function buildRichMenuJson(m){
     selected:m.selected!==false,
     name:String(m.name||'').trim(),
     chatBarText:String(m.chatBarText||'').trim()||'メニュー',
-    areas:m.areas.map(a=>({bounds:{x:Math.round(a.x),y:Math.round(a.y),width:Math.round(a.w),height:Math.round(a.h)},action:buildAction(a.action)}))
+    areas:m.areas.map(a=>({bounds:{x:Math.round(a.x),y:Math.round(a.y),width:Math.round(a.w),height:Math.round(a.h)},action:buildAction(getAreaAction(a))}))
   }
 }
 
@@ -1560,17 +1606,17 @@ function requireCurrentMenuForLine(){
   const m=currentMenu();
   if(!m)throw new Error('メニューがありません。');
   if(!m.bgImage&&!m.bgImageData)throw new Error('背景画像を設定してください。');
-  if(!Array.isArray(m.areas)||m.areas.length===0)throw new Error('タップエリアを1つ以上作成してください。');
   return m;
 }
 async function uploadCurrentMenuToLine(){
   const m=requireCurrentMenuForLine();
+  const richMenu=buildRichMenuJson(m);
   requireLineTokenInput();
   setApiResult('LINEに反映中です...');
   const image=makeUploadImageDataUrl(m);
   if(image.bytes>1024*1024)throw new Error('画像サイズが1MBを超えています。背景画像を軽くしてください。現在: '+formatBytes(image.bytes));
   const data=await appApi('upload-richmenu',{
-    richMenu:buildRichMenuJson(m),
+    richMenu,
     imageDataUrl:image.dataUrl,
     alias:(m.alias||'').trim(),
     oldRichMenuId:m.richMenuId||''
@@ -1699,18 +1745,10 @@ if($('btnCloseDrawer'))$('btnCloseDrawer').addEventListener('click',closeSideDra
 if($('drawerBackdrop'))$('drawerBackdrop').addEventListener('click',closeSideDrawer);
 
 // お手軽保存はブラウザ保存のみ。LINE APIへの反映は btnSetDefault（LINEに反映）で行います。
-if($('btnApiUpload'))$('btnApiUpload').addEventListener('click',e=>{
+if($('btnApiUpload'))$('btnApiUpload').addEventListener('click',async e=>{
   e.preventDefault();
   e.stopImmediatePropagation();
-  try{
-    if(typeof saveProjectToLocal==='function')saveProjectToLocal(true);
-    if(typeof markProjectFileSaved==='function')markProjectFileSaved();
-    if(typeof updateProjectSaveStatus==='function')updateProjectSaveStatus('お手軽保存済み '+(typeof formatSaveTime==='function'?formatSaveTime(new Date()):''),'saved');
-    showToast('保存しました','success');
-  }catch(error){
-    const msg=(error&&error.message)||'保存に失敗しました。';
-    showToast(msg,'error');
-  }
+  await saveProjectToLocal(true);
 });
 bindLineButton('btnSetDefault',uploadCurrentMenuToLine);
 bindLineButton('btnClearDefault',clearDefaultRichMenu);
@@ -1769,17 +1807,283 @@ function currentClientProjectName(){
   return main||tokenName||'未設定クライアント';
 }
 function clientProjectStorageKey(){
-  const name=currentClientProjectName();
-  return LOCAL_PROJECT_KEY+'::client::'+encodeURIComponent(name).slice(0,120);
+  return clientProjectKeyFromName(currentClientProjectName());
 }
+const browserProjectPrefix=LOCAL_PROJECT_KEY+'::client::';
+let browserProjectIndex=[];
+let activeBrowserProjectKey='';
+let browserStorageProblem='';
+let projectRevision=0;
+let browserStorageReady;
+let browserSaveQueue=Promise.resolve();
+
+function isBrowserProject(data){
+  return data?.app==='richmenu-plus' && Array.isArray(data.menus) &&
+    data.menus.length>0 && data.menus.every(menu=>menu && typeof menu==='object' && !Array.isArray(menu));
+}
+
+const browserArchiveApp='richmenu-plus-browser-backup';
+
+async function downloadBrowserBackup(){
+  try{
+    let projects;
+    try{
+      const db=await getBrowserStorage();
+      const records=await browserStorageTransaction(db,'projects','readonly',transaction=>
+        browserStorageRequest(transaction.objectStore('projects').getAll()));
+      projects=await Promise.all(records.map(unpackBrowserProject));
+    }catch(error){
+      if(!browserStorageProblem)throw error;
+      projects=Array.from(readLegacyBrowserProjects().projects.values());
+    }
+    const draft=hasProjectFileUnsavedChanges&&menus.length?projectBackupData():null;
+    if(draft)projects.push({...draft,clientProjectName:currentClientProjectName()+'（編集中）'});
+    if(!projects.length){showToast('書き出す保存データがありません','error');return;}
+    const backup={app:browserArchiveApp,version:1,id:uid('backup'),exportedAt:new Date().toISOString(),clients:getSavedClients(),projects};
+    const file=new Blob([JSON.stringify(backup)],{type:'application/json'});
+    triggerDownload(file,'richmenu-all-'+backup.exportedAt.replace(/[:.]/g,'-')+'.json');
+    showToast(projects.length+'件をJSONに書き出しました','success');
+  }catch(error){showToast('全件バックアップに失敗しました。'+error.message,'error');}
+}
+
+async function restoreBrowserBackup(backup){
+  if(backup.version!==1||typeof backup.id!=='string'||!backup.id||
+    !Array.isArray(backup.projects)||!backup.projects.length||!backup.projects.every(isBrowserProject)){
+    throw new Error('全件バックアップの形式が正しくありません。');
+  }
+  if(!confirm(backup.projects.length+'件を保存一覧に追加します。同名の保存データは「復元」の付いた別名で追加します。続けますか？'))return;
+  const db=await getBrowserStorage();
+  const clients=Array.isArray(backup.clients)?backup.clients.filter(client=>client?.id):[];
+  const records=await Promise.all(backup.projects.map(data=>{
+    const restoredClients=new Map(clients.map(client=>[client.id,client]));
+    for(const client of (Array.isArray(data.clients)?data.clients:[])){
+      if(client?.id)restoredClients.set(client.id,client);
+    }
+    return makeBrowserProjectRecord('',{...data,clients:Array.from(restoredClients.values())});
+  }));
+  const restored=await browserStorageTransaction(db,['projects','settings'],'readwrite',async transaction=>{
+    const store=transaction.objectStore('projects');
+    const settings=transaction.objectStore('settings');
+    const archiveKey='import:'+backup.id;
+    if(await browserStorageRequest(settings.get(archiveKey)))return false;
+    const entries=await browserStorageRequest(store.getAll());
+    const keys=new Set(entries.map(entry=>entry.key));
+    const names=new Set(entries.map(entry=>entry.summary.name));
+    for(const record of records){
+      const baseName=record.summary.name;
+      let name=baseName;
+      let suffix=1;
+      let key=browserProjectPrefix+encodeURIComponent(name);
+      while(names.has(name)||keys.has(key)){
+        name=baseName+'（復元'+(suffix>1?' '+suffix:'')+'）';
+        key=browserProjectPrefix+encodeURIComponent(name);
+        suffix++;
+      }
+      keys.add(key);
+      names.add(name);
+      record.key=key;
+      record.data.clientProjectName=name;
+      record.data.clientProjectStorageKey=key;
+      record.summary=browserProjectSummary(key,record.data);
+      store.add(record);
+    }
+    settings.put(true,archiveKey);
+    return true;
+  });
+  await refreshBrowserProjectIndex(db);
+  showToast(restored?records.length+'件を保存一覧に追加しました':'このバックアップは読み込み済みです','success');
+}
+
+function makeBrowserBackupActions(){
+  const section=document.createElement('section');
+  section.className='project-browser-backup';
+  const title=document.createElement('strong');
+  title.textContent='まとめてバックアップ';
+  const note=document.createElement('p');
+  note.textContent='保存済みの全クライアントと編集中の内容をJSONに書き出します。ファイルにはLINE連携情報が含まれる場合があります。';
+  const actions=document.createElement('div');
+  actions.className='button-row';
+  const save=document.createElement('button');
+  save.type='button';
+  save.className='btn btn-primary';
+  save.textContent='全件をJSONで保存';
+  save.addEventListener('click',async ()=>{
+    save.disabled=true;
+    try{await downloadBrowserBackup();}finally{save.disabled=false;}
+  });
+  const load=document.createElement('button');
+  load.type='button';
+  load.className='btn';
+  load.textContent='全件バックアップを読み込む';
+  load.addEventListener('click',()=>$('projectFileInput')?.click());
+  actions.append(save,load);
+  section.append(title,note,actions,createProjectSaveStatus());
+  return section;
+}
+
+function readLegacyBrowserProjects(){
+  const projects=new Map();
+  let root;
+  try{root=JSON.parse(localStorage.getItem(LOCAL_PROJECT_KEY)||'null');}catch(_){}
+  const lastKey=root?.app==='richmenu-plus-autosave-pointer'?root.key:LOCAL_PROJECT_KEY;
+  let oldIndex=[];
+  try{
+    const savedIndex=JSON.parse(localStorage.getItem(LOCAL_PROJECT_CLIENT_INDEX_KEY)||'[]');
+    if(Array.isArray(savedIndex))oldIndex=savedIndex;
+  }catch(_){}
+  if(isBrowserProject(root))projects.set(LOCAL_PROJECT_KEY,root);
+  for(let i=0;i<localStorage.length;i++){
+    const key=localStorage.key(i);
+    if(!key?.startsWith(browserProjectPrefix))continue;
+    try{
+      const data=JSON.parse(localStorage.getItem(key));
+      if(isBrowserProject(data)){
+        const indexEntry=oldIndex.find(entry=>entry?.key===key);
+        if(!data.clientProjectName&&indexEntry?.name)data.clientProjectName=indexEntry.name;
+        if(!data.savedAt&&indexEntry?.savedAt)data.savedAt=indexEntry.savedAt;
+        projects.set(key,data);
+      }
+    }catch(error){console.warn('旧保存データを読み込めませんでした',error.name);}
+  }
+  return {projects,lastKey:projects.has(lastKey)?lastKey:''};
+}
+
+function browserProjectSummary(key,data){
+  return {
+    key,
+    name:data.clientProjectName||data.projectName||'旧形式の保存データ',
+    savedAt:data.savedAt||'',
+    menuCount:data.menus.length,
+    images:data.menus.filter(menu=>menu.bgImageData||menu.backgroundBlob).length,
+    missingImages:data.menus.filter(menu=>!menu.bgImageData&&!menu.backgroundBlob&&
+      (menu.browserSaveImageOmitted||menu.externalImageRequired)).length
+  };
+}
+
+function browserStorageRequest(request){
+  return new Promise((resolve,reject)=>{
+    request.onsuccess=()=>resolve(request.result);
+    request.onerror=()=>reject(request.error);
+  });
+}
+
+async function browserStorageTransaction(db,stores,mode,action){
+  const transaction=db.transaction(stores,mode);
+  const completion=new Promise((resolve,reject)=>{
+    transaction.oncomplete=resolve;
+    transaction.onabort=()=>reject(transaction.error||new Error('保存処理が中断されました。'));
+  });
+  try{
+    const result=await action(transaction);
+    await completion;
+    return result;
+  }catch(error){
+    try{transaction.abort();}catch(_){}
+    await completion.catch(()=>{});
+    throw error;
+  }
+}
+
+async function makeBrowserProjectRecord(key,data){
+  const storedMenus=await Promise.all(data.menus.map(async menu=>{
+    if(!menu.bgImageData||!menu.bgImageData.startsWith('data:'))return {...menu};
+    const comma=menu.bgImageData.indexOf(',');
+    const header=menu.bgImageData.slice(5,comma);
+    if(comma<0||!header.startsWith('image/')||!header.endsWith(';base64'))return {...menu};
+    const type=header.slice(0,-7);
+    let bytes;
+    try{bytes=Uint8Array.from(atob(menu.bgImageData.slice(comma+1)),character=>character.charCodeAt(0));}
+    catch(_){return {...menu};}
+    return {...menu,bgImageData:null,backgroundBlob:new Blob([bytes],{type})};
+  }));
+  const stored={...data,menus:storedMenus};
+  return {key,data:stored,summary:browserProjectSummary(key,stored)};
+}
+
+async function unpackBrowserProject(record){
+  const restored=await Promise.all(record.data.menus.map(async menu=>{
+    const {backgroundBlob,...data}=menu;
+    if(backgroundBlob){
+      data.bgImageData=await new Promise((resolve,reject)=>{
+        const reader=new FileReader();
+        reader.onload=()=>resolve(reader.result);
+        reader.onerror=()=>reject(reader.error);
+        reader.readAsDataURL(backgroundBlob);
+      });
+    }
+    return data;
+  }));
+  return {...record.data,menus:restored};
+}
+
+async function openBrowserStorage(){
+  const request=indexedDB.open('richmenu_plus_browser_projects',1);
+  request.onupgradeneeded=()=>{
+    request.result.createObjectStore('projects',{keyPath:'key'});
+    request.result.createObjectStore('settings');
+  };
+  const db=await browserStorageRequest(request);
+  db.onversionchange=()=>db.close();
+  try{
+    const migrated=await browserStorageTransaction(db,'settings','readonly',transaction=>
+      browserStorageRequest(transaction.objectStore('settings').get('legacyMigrated')));
+    if(migrated)return db;
+    const {projects,lastKey}=readLegacyBrowserProjects();
+    const records=await Promise.all(Array.from(projects,([key,data])=>makeBrowserProjectRecord(key,data)));
+    await browserStorageTransaction(db,['projects','settings'],'readwrite',async transaction=>{
+      const settings=transaction.objectStore('settings');
+      if(await browserStorageRequest(settings.get('legacyMigrated')))return;
+      const store=transaction.objectStore('projects');
+      for(const record of records)store.add(record);
+      for(const record of records){
+        const saved=await browserStorageRequest(store.get(record.key));
+        const original=browserProjectSummary(record.key,projects.get(record.key));
+        if(!saved||saved.summary.menuCount!==original.menuCount||saved.summary.images!==original.images){
+          throw new Error('旧保存データのコピーを確認できませんでした。');
+        }
+      }
+      if(lastKey)settings.put(lastKey,'lastProject');
+      settings.put(true,'legacyMigrated');
+    });
+    return db;
+  }catch(error){
+    db.close();
+    throw error;
+  }
+}
+
+function getBrowserStorage(){
+  if(!browserStorageReady)browserStorageReady=openBrowserStorage().catch(error=>{
+    browserStorageReady=null;
+    browserStorageProblem='ブラウザ保存を利用できません。既存の保存内容を確認し、必要に応じてJSONに書き出してください。';
+    throw error;
+  });
+  return browserStorageReady;
+}
+
+async function refreshBrowserProjectIndex(db){
+  const records=await browserStorageTransaction(db,'projects','readonly',transaction=>
+    browserStorageRequest(transaction.objectStore('projects').getAll()));
+  browserProjectIndex=records.map(record=>record.summary)
+    .sort((a,b)=>String(b.savedAt).localeCompare(String(a.savedAt)));
+  browserStorageProblem='';
+  renderProjectClientListMenu();
+}
+
+async function getBrowserProjectData(key){
+  try{
+    const db=await getBrowserStorage();
+    const record=await browserStorageTransaction(db,'projects','readonly',transaction=>
+      browserStorageRequest(transaction.objectStore('projects').get(key)));
+    return record?unpackBrowserProject(record):null;
+  }catch(error){
+    if(!browserStorageProblem)throw error;
+    return readLegacyBrowserProjects().projects.get(key)||null;
+  }
+}
+
 function readClientProjectIndex(){
-  try{const data=JSON.parse(localStorage.getItem(LOCAL_PROJECT_CLIENT_INDEX_KEY)||'[]');return Array.isArray(data)?data:[]}catch(e){return[]}
-}
-function updateClientProjectIndex(key,name,savedAt){
-  const list=readClientProjectIndex().filter(item=>item&&item.key!==key);
-  list.unshift({key,name,savedAt});
-  localStorage.setItem(LOCAL_PROJECT_CLIENT_INDEX_KEY,JSON.stringify(list.slice(0,50)));
-  if(typeof renderProjectClientListMenu==='function')renderProjectClientListMenu();
+  return browserProjectIndex;
 }
 function formatSaveTime(date){
   const d=date instanceof Date?date:new Date(date||Date.now());
@@ -1788,20 +2092,28 @@ function formatSaveTime(date){
   const ss=String(d.getSeconds()).padStart(2,'0');
   return hh+':'+mm+':'+ss;
 }
-function ensureProjectSaveStatusElement(parent){
-  const el=$('projectAutosaveStatus');
-  if(el)el.remove();
-  return null;
+let projectSaveStatus={message:'保存データを確認中…',state:'pending'};
+function updateProjectSaveStatus(message,state=''){
+  projectSaveStatus={message,state};
+  for(const el of document.querySelectorAll('[data-project-save-status]')){
+    if(el.textContent!==message)el.textContent=message;
+    if(el.dataset.state!==state)el.dataset.state=state;
+  }
 }
-function updateProjectSaveStatus(message,state='') {
-  // 管理カード内の自動保存・保存先ステータス表示は出さない。
-  // 保存状態は必要な場面だけトーストや確認ダイアログで伝えます。
+function createProjectSaveStatus(){
+  const el=document.createElement('div');
+  el.className='project-browser-status';
+  el.dataset.projectSaveStatus='';
+  el.dataset.state=projectSaveStatus.state;
+  el.setAttribute('role','status');
+  el.textContent=projectSaveStatus.message;
+  return el;
 }
 function markProjectFileDirty(){
   if(restoringProject)return;
   hasProjectFileUnsavedChanges=true;
-  if(isProjectAutoSaveEnabled()) updateProjectSaveStatus('変更あり（保存確認待ち）｜保存先：'+currentClientProjectName(),'dirty');
-  else updateProjectSaveStatus('変更あり（自動保存OFF）｜保存先：'+currentClientProjectName(),'dirty');
+  projectRevision++;
+  updateProjectSaveStatus('未保存の変更があります','dirty');
 }
 function markProjectFileSaved(){
   hasProjectFileUnsavedChanges=false;
@@ -1815,75 +2127,6 @@ window.addEventListener('beforeunload',e=>{
 });
 
 
-function isQuotaExceededError(e){
-  return !!e && (
-    e.name==='QuotaExceededError' ||
-    e.name==='NS_ERROR_DOM_QUOTA_REACHED' ||
-    e.code===22 ||
-    e.code===1014 ||
-    String(e.message||'').toLowerCase().includes('quota') ||
-    String(e.message||'').includes('容量')
-  );
-}
-function readLocalProjectRaw(){
-  const raw=localStorage.getItem(LOCAL_PROJECT_KEY);
-  if(!raw)return null;
-  try{
-    const pointer=JSON.parse(raw);
-    if(pointer&&pointer.app==='richmenu-plus-autosave-pointer'&&pointer.key){
-      return localStorage.getItem(pointer.key)||null;
-    }
-  }catch(e){}
-  return raw;
-}
-function writeLocalProjectPointer(key,name,savedAt,saveMode){
-  const pointer={
-    app:'richmenu-plus-autosave-pointer',
-    version:'1.0',
-    key,
-    name:name||'未設定クライアント',
-    savedAt:savedAt||new Date().toISOString(),
-    saveMode:saveMode||'full'
-  };
-  localStorage.setItem(LOCAL_PROJECT_KEY,JSON.stringify(pointer));
-}
-function pruneOldClientAutosaves(excludeKey,limit=8){
-  const list=readClientProjectIndex();
-  let removed=0;
-  for(let i=list.length-1;i>=0;i--){
-    const item=list[i];
-    if(!item||!item.key||item.key===excludeKey)continue;
-    try{localStorage.removeItem(item.key);removed++;}catch(e){}
-    list.splice(i,1);
-    if(removed>=limit)break;
-  }
-  try{localStorage.setItem(LOCAL_PROJECT_CLIENT_INDEX_KEY,JSON.stringify(list));}catch(e){}
-  return removed;
-}
-function writeClientAutosaveWithCleanup(key,json){
-  try{
-    localStorage.setItem(key,json);
-    return {ok:true,cleaned:false};
-  }catch(e){
-    if(!isQuotaExceededError(e))throw e;
-    try{localStorage.removeItem(LOCAL_PROJECT_KEY);}catch(_){}
-    pruneOldClientAutosaves(key,12);
-    try{
-      localStorage.setItem(key,json);
-      return {ok:true,cleaned:true};
-    }catch(e2){
-      if(!isQuotaExceededError(e2))throw e2;
-      throw e2;
-    }
-  }
-}
-function makeProjectStoragePayload(includeImages=true){
-  const data=projectData({includeImages});
-  return {data,json:JSON.stringify(data)};
-}
-function projectHasImages(){
-  return menus.some(m=>!!m.bgImageData);
-}
 function projectData(options={}){
   const includeImages=options.includeImages!==false;
   const saveKind=options.saveKind||'browser';
@@ -1976,7 +2219,7 @@ function loadProjectData(data){
       const token=String(data.channelAccessToken||'');
       if($('lineTokenInput'))$('lineTokenInput').value=token;
       if(token){
-        localStorage.setItem(LINE_TOKEN_LOCAL_KEY,token);
+        try{localStorage.setItem(LINE_TOKEN_LOCAL_KEY,token);}catch(_){}
         sessionStorage.removeItem(LINE_TOKEN_SESSION_KEY);
       }else{
         localStorage.removeItem(LINE_TOKEN_LOCAL_KEY);
@@ -1984,7 +2227,13 @@ function loadProjectData(data){
       }
       if($('rememberLineToken'))$('rememberLineToken').checked=!!token;
     }
-    if(Array.isArray(data.clients))setSavedClients(data.clients);
+    if(Array.isArray(data.clients)){
+      try{
+        const clients=new Map(getSavedClients().map(client=>[client.id,client]));
+        for(const client of data.clients){if(client?.id&&!clients.has(client.id))clients.set(client.id,client);}
+        setSavedClients(Array.from(clients.values()));
+      }catch(_){}
+    }
     if(Object.prototype.hasOwnProperty.call(data,'currentClientId'))currentClientId=data.currentClientId||'';
     renderClientSelect();
 
@@ -2006,7 +2255,7 @@ function loadProjectData(data){
       selected:d.selected!==false,
       bgImage:null,
       bgImageData:typeof d.bgImageData==='string'&&d.bgImageData?d.bgImageData:null,
-      areas:Array.isArray(d.areas)?d.areas:[],
+      areas:Array.isArray(d.areas)?d.areas.map(area=>normalizeAreaAction({...area})):[],
       users:Array.isArray(d.users)?d.users:[],
       uploadStatus:d.uploadStatus||'new',
       richMenuId:d.richMenuId||null,
@@ -2037,105 +2286,56 @@ function updateSaveStatus(msg,type=''){
   updateProjectSaveStatus(msg,type==='error'?'error':(type||''));
   setHeaderStatus(msg,type==='error'?'error':'');
 }
-function saveProjectToLocal(show=false){
-  if(restoringProject||!menus.length)return;
-  if(!show && !isProjectAutoSaveEnabled()){
-    updateProjectSaveStatus('変更あり（自動保存OFF）｜保存先：'+currentClientProjectName(),'dirty');
-    return;
-  }
-  const clientKey=clientProjectStorageKey();
-  const clientName=currentClientProjectName();
-  let data=null;
-  let saveMode='full';
-  try{
-    // 以前の版では「最後の保存」と「クライアント別保存」に同じ大きいJSONを二重保存していました。
-    // 画像入りデータは大きくなりやすいので、最後の保存はポインターだけにして容量を節約します。
-    try{localStorage.removeItem(LOCAL_PROJECT_KEY);}catch(_){}
-
-    let payload=makeProjectStoragePayload(true);
-    data=payload.data;
-    try{
-      writeClientAutosaveWithCleanup(clientKey,payload.json);
-      saveMode='full';
-    }catch(e){
-      if(!isQuotaExceededError(e))throw e;
-      // それでも容量が足りない場合は、作業内容だけを守るため画像データを外した軽量保存に切り替えます。
-      payload=makeProjectStoragePayload(false);
-      data=payload.data;
-      writeClientAutosaveWithCleanup(clientKey,payload.json);
-      saveMode='compact-no-images';
-    }
-    writeLocalProjectPointer(clientKey,clientName,data.savedAt,saveMode);
-    updateClientProjectIndex(clientKey,clientName,data.savedAt);
-    const fileNote=hasProjectFileUnsavedChanges?'｜ファイル未保存':'';
-    if(saveMode==='compact-no-images'){
-      updateProjectSaveStatus('容量が大きいため画像なしでブラウザ保存済み '+formatSaveTime(data.savedAt)+'｜保存先：'+clientName+fileNote,'saved');
-      if(show)showToast('容量が大きいため、画像なしでブラウザ保存しました。画像も残す場合はバックアップ保存を使ってください。','error');
-    }else{
-      updateProjectSaveStatus('ブラウザ保存済み '+formatSaveTime(data.savedAt)+'｜保存先：'+clientName+fileNote,'saved');
-      if(show)showToast('このブラウザに保存しました','success');
-    }
-  }catch(e){
-    const msg=isQuotaExceededError(e)
-      ? 'ブラウザ保存失敗：ブラウザ保存容量が足りません。バックアップ保存を使ってください。'
-      : 'ブラウザ保存失敗：'+e.message;
-    updateProjectSaveStatus(msg,'error');
-    if(show)showToast(msg,'error');
-  }
-}
-function scheduleAutoSave(){
-  if(restoringProject)return;
-  clearTimeout(autoSaveTimer);
-  if(!isProjectAutoSaveEnabled()){
-    updateProjectSaveStatus('変更あり（自動保存OFF）｜保存先：'+currentClientProjectName(),'dirty');
-    return;
-  }
-  // 常時の自動保存は行わず、クライアント変更時とページ離脱時に保存確認を出す方式に統一します。
-  updateProjectSaveStatus('変更あり（保存確認待ち）｜保存先：'+currentClientProjectName(),'dirty');
-}
-function restoreProjectFromLocal(){
-  const raw=readLocalProjectRaw();
-  if(!raw){showToast('ブラウザ保存データがありません','error');return false}
-  if(menus.length&&!(menus.length===1&&menus[0].areas.length===0&&!menus[0].bgImageData)){
-    if(!confirm('現在の編集中データを、ブラウザ保存データで置き換えますか？'))return false;
-  }
-  try{
-    const data=JSON.parse(raw);
-    loadProjectData(data);
-    const note=data.browserSaveMode==='compact-no-images'?'（画像なし）':'';
-    showToast('ブラウザ保存から復元しました'+note,'success');
-    return true;
-  }
-  catch(e){showToast('復元失敗: '+e.message,'error');return false}
-}
-function clearLocalProject(){
-  if(!confirm('このブラウザに保存されたリッチメニュープラスの作業データを削除しますか？\n関連するチャネルアクセストークンも削除されます。'))return;
+async function saveProjectToLocal(show=false){
+  if(restoringProject||!menus.length||(!show&&!isProjectAutoSaveEnabled()))return false;
   const key=clientProjectStorageKey();
-  const clientName=currentClientProjectName();
-  localStorage.removeItem(LOCAL_PROJECT_KEY);
-  localStorage.removeItem(key);
-  const list=readClientProjectIndex().filter(item=>item&&item.key!==key);
-  localStorage.setItem(LOCAL_PROJECT_CLIENT_INDEX_KEY,JSON.stringify(list));
+  const data=projectData();
+  const revision=projectRevision;
+  const pending=browserSaveQueue.then(()=>writeBrowserProject(key,data,revision,show));
+  browserSaveQueue=pending.catch(()=>{});
+  return pending;
+}
+async function writeBrowserProject(key,data,revision,show){
+  const button=$('btnApiUpload');
+  if(show&&button)button.disabled=true;
+  updateProjectSaveStatus('このブラウザに保存中…','pending');
   try{
-    const clients=getSavedClients().filter(c=>{
-      if(currentClientId && c.id===currentClientId)return false;
-      if(clientName && c.name===clientName)return false;
+    const db=await getBrowserStorage();
+    const record=await makeBrowserProjectRecord(key,data);
+    const saved=await browserStorageTransaction(db,['projects','settings'],'readwrite',async transaction=>{
+      const store=transaction.objectStore('projects');
+      const existing=await browserStorageRequest(store.get(key));
+      if(existing && activeBrowserProjectKey!==key){
+        if(!show||!confirm('「'+record.summary.name+'」の保存済みデータを上書きしますか？'))return false;
+      }
+      store.put(record);
+      transaction.objectStore('settings').put(key,'lastProject');
       return true;
     });
-    setSavedClients(clients);
-  }catch(e){}
-  currentClientId='';
-  localStorage.removeItem(LINE_TOKEN_LOCAL_KEY);
-  sessionStorage.removeItem(LINE_TOKEN_SESSION_KEY);
-  if($('lineTokenInput'))$('lineTokenInput').value='';
-  if($('clientNameInput'))$('clientNameInput').value='';
-  if($('rememberLineToken'))$('rememberLineToken').checked=true;
-  renderClientSelect();
-  if(typeof renderProjectClientListMenu==='function')renderProjectClientListMenu();
-  updateSaveStatus('ブラウザ保存データとトークンを削除しました。');
-  showToast('ブラウザ保存データとトークンを削除しました');
+    if(!saved){
+      updateProjectSaveStatus('未保存｜同名の保存データがあります','dirty');
+      return false;
+    }
+    if(revision===projectRevision){
+      activeBrowserProjectKey=key;
+      hasProjectFileUnsavedChanges=false;
+      updateProjectSaveStatus('保存済み '+formatSaveTime(data.savedAt)+' · 画像 '+record.summary.images+'枚','saved');
+    }else if(projectSaveStatus.state==='pending'){
+      updateProjectSaveStatus('未保存の変更があります','dirty');
+    }
+    if(show)showToast('このブラウザに保存しました','success');
+    refreshBrowserProjectIndex(db).catch(error=>console.warn('保存一覧の再読み込みに失敗しました',error.name));
+    return true;
+  }catch(error){
+    const detail=error?.name==='QuotaExceededError'?'ブラウザの空き容量が不足しています。':'ブラウザの保存領域を利用できません。';
+    const message='保存できませんでした。'+detail+' 編集中の内容はJSONで書き出せます。';
+    updateProjectSaveStatus(message,'error');
+    if(show)showToast(message,'error');
+    return false;
+  }finally{
+    if(show&&button)button.disabled=false;
+  }
 }
-
 function isClientVersionMode(){
   return window.RICHMENU_CLIENT_MODE===true || document.body.classList.contains('client-version') || document.documentElement.dataset.appMode==='client';
 }
@@ -2158,67 +2358,58 @@ function clientProjectDisplayTime(savedAt){
   const dd=String(d.getDate()).padStart(2,'0');
   return '最終保存：'+yy+'/'+mm+'/'+dd+' '+formatSaveTime(d);
 }
-function readValidClientProjectIndex(){
-  const seen=new Set();
-  return readClientProjectIndex().filter(item=>{
-    if(!item||!item.key||seen.has(item.key))return false;
-    if(!localStorage.getItem(item.key))return false;
-    seen.add(item.key);
-    return true;
-  });
-}
 function clientProjectKeyFromName(name){
-  const safeName=String(name||'未設定クライアント').trim()||'未設定クライアント';
-  return LOCAL_PROJECT_KEY+'::client::'+encodeURIComponent(safeName).slice(0,120);
+  const normalized=String(name||'未設定クライアント').trim()||'未設定クライアント';
+  const encoded=encodeURIComponent(normalized);
+  const legacyKey=browserProjectPrefix+encoded.slice(0,120);
+  const legacyMatch=browserProjectIndex.find(item=>item.key===legacyKey&&item.name===normalized);
+  return legacyMatch?.key||browserProjectPrefix+encoded;
 }
-function readClientProjectData(item){
-  if(!item||!item.key)return null;
-  try{return JSON.parse(localStorage.getItem(item.key)||'null');}
-  catch(e){return null;}
+function clientProjectKindText(item){
+  const summary='メニュー '+item.menuCount+'件 · 画像 '+item.images+'枚';
+  return item.missingImages?summary+' · 未保存の画像 '+item.missingImages+'枚':summary;
 }
-function clientProjectKindText(data){
-  if(!data)return '状態：保存データを確認できません';
-  if(data.browserSaveMode==='compact-no-images')return '状態：ブラウザ保存あり（画像なし）';
-  return '状態：ブラウザ保存あり';
-}
-function renameClientProjectStorage(item){
-  if(!item||!item.key)return;
-  const oldName=item.name||'未設定クライアント';
-  const nextName=prompt('クライアント名を変更してください。',oldName);
-  if(nextName===null)return;
-  const newName=String(nextName).trim();
+async function renameClientProjectStorage(item){
+  const nextName=prompt('クライアント名を変更してください。',item.name);
+  if(nextName===null||nextName.trim()===item.name)return;
+  const newName=nextName.trim();
   if(!newName){showToast('クライアント名を入力してください','error');return;}
   const newKey=clientProjectKeyFromName(newName);
-  if(newKey!==item.key && localStorage.getItem(newKey)){
-    showToast('同じ名前の保存データがあります','error');
-    return;
-  }
-  const data=readClientProjectData(item);
-  if(!data){showToast('保存データが見つかりません','error');renderProjectClientListMenu();return;}
-  data.clientProjectName=newName;
-  if(data.projectName && oldName && String(data.projectName).includes(oldName))data.projectName=String(data.projectName).replace(oldName,newName);
-  data.savedAt=new Date().toISOString();
   try{
-    localStorage.setItem(newKey,JSON.stringify(data));
-    if(newKey!==item.key)localStorage.removeItem(item.key);
-    const list=readClientProjectIndex().map(x=>{
-      if(x&&x.key===item.key)return {key:newKey,name:newName,savedAt:data.savedAt};
-      return x;
+    const db=await getBrowserStorage();
+    await browserStorageTransaction(db,['projects','settings'],'readwrite',async transaction=>{
+      const store=transaction.objectStore('projects');
+      const settings=transaction.objectStore('settings');
+      const record=await browserStorageRequest(store.get(item.key));
+      if(!record)throw new Error('保存データが見つかりません。');
+      if(newKey!==item.key&&await browserStorageRequest(store.get(newKey))){
+        throw new Error('同じ名前の保存データがあります。');
+      }
+      const name=record.data.clientProjectName;
+      record.key=newKey;
+      record.data.clientProjectName=newName;
+      record.data.clientProjectStorageKey=newKey;
+      record.data.savedAt=new Date().toISOString();
+      if(name&&record.data.projectName?.includes(name))record.data.projectName=record.data.projectName.replace(name,newName);
+      if(Array.isArray(record.data.clients)){
+        record.data.clients=record.data.clients.map(client=>client?.name===name?{...client,name:newName}:client);
+      }
+      record.summary=browserProjectSummary(newKey,record.data);
+      store.put(record);
+      if(newKey!==item.key)store.delete(item.key);
+      if(await browserStorageRequest(settings.get('lastProject'))===item.key)settings.put(newKey,'lastProject');
     });
-    localStorage.setItem(LOCAL_PROJECT_CLIENT_INDEX_KEY,JSON.stringify(list));
-    const clients=getSavedClients().map(c=>{
-      if(c&&(c.name===oldName || (data.currentClientId&&c.id===data.currentClientId)))return {...c,name:newName};
-      return c;
-    });
-    setSavedClients(clients);
-    const clientInput=$('clientProjectNameInput');
-    if(clientInput&&clientInput.value.trim()===oldName)clientInput.value=newName;
-    const tokenName=$('clientNameInput');
-    if(tokenName&&tokenName.value.trim()===oldName)tokenName.value=newName;
+    if(activeBrowserProjectKey===item.key){
+      activeBrowserProjectKey=newKey;
+      if($('clientProjectNameInput'))$('clientProjectNameInput').value=newName;
+      if($('clientNameInput'))$('clientNameInput').value=newName;
+    }
+    try{setSavedClients(getSavedClients().map(client=>client?.name===item.name?{...client,name:newName}:client));}
+    catch(_){}
     renderClientSelect();
-    renderProjectClientListMenu();
+    await refreshBrowserProjectIndex(db);
     showToast('クライアント名を変更しました','success');
-  }catch(e){showToast('名前変更に失敗しました: '+e.message,'error');}
+  }catch(error){showToast('名前変更に失敗しました。'+error.message,'error');}
 }
 
 function confirmClientBrowserDelete(name){
@@ -2232,7 +2423,7 @@ function confirmClientBrowserDelete(name){
         '<div class="client-delete-confirm-head"><strong id="clientDeleteConfirmTitle">ブラウザ保存を削除しますか？</strong></div>'+
         '<div class="client-delete-confirm-body">'+
           '<p class="client-delete-confirm-message" id="clientDeleteConfirmMessage"></p>'+
-          '<div class="client-delete-confirm-note">削除されるのは、このブラウザ内に保存されているクライアント管理データです。JSONバックアップとLINE公式側に反映済みのリッチメニューは削除されません。</div>'+
+          '<div class="client-delete-confirm-note">削除対象は、このブラウザの保存一覧にあるデータです。移行前のコピーは旧データの復旧メニューから確認できます。</div>'+
           '<div class="client-delete-confirm-actions">'+
             '<button type="button" class="btn btn-danger" id="clientDeleteYesBtn">はい、削除する</button>'+
             '<button type="button" class="btn" id="clientDeleteNoBtn">いいえ</button>'+
@@ -2269,13 +2460,18 @@ function confirmClientBrowserDelete(name){
 async function deleteClientProjectStorage(item){
   if(!item||!item.key)return;
   const name=item.name||'未設定クライアント';
-  const data=readClientProjectData(item)||{};
   const ok=await confirmClientBrowserDelete(name);
   if(!ok)return;
   try{
-    localStorage.removeItem(item.key);
-    const nextIndex=readClientProjectIndex().filter(x=>x&&x.key!==item.key);
-    localStorage.setItem(LOCAL_PROJECT_CLIENT_INDEX_KEY,JSON.stringify(nextIndex));
+    const db=await getBrowserStorage();
+    const data=await browserStorageTransaction(db,['projects','settings'],'readwrite',async transaction=>{
+      const projects=transaction.objectStore('projects');
+      const settings=transaction.objectStore('settings');
+      const record=await browserStorageRequest(projects.get(item.key));
+      projects.delete(item.key);
+      if(await browserStorageRequest(settings.get('lastProject'))===item.key)settings.delete('lastProject');
+      return record?.data||{};
+    });
     const clients=getSavedClients().filter(c=>{
       if(!c)return false;
       if(data.currentClientId&&c.id===data.currentClientId)return false;
@@ -2287,8 +2483,9 @@ async function deleteClientProjectStorage(item){
     if(token && localStorage.getItem(LINE_TOKEN_LOCAL_KEY)===token)localStorage.removeItem(LINE_TOKEN_LOCAL_KEY);
     if(token && sessionStorage.getItem(LINE_TOKEN_SESSION_KEY)===token)sessionStorage.removeItem(LINE_TOKEN_SESSION_KEY);
     const activeName=currentClientProjectName();
-    const deletingCurrent=activeName===name || (data.currentClientId&&currentClientId===data.currentClientId);
+    const deletingCurrent=activeBrowserProjectKey===item.key || activeName===name || (data.currentClientId&&currentClientId===data.currentClientId);
     if(deletingCurrent){
+      activeBrowserProjectKey='';
       currentClientId='';
       if($('lineTokenInput'))$('lineTokenInput').value='';
       if($('clientProjectNameInput'))$('clientProjectNameInput').value='';
@@ -2305,7 +2502,7 @@ async function deleteClientProjectStorage(item){
       markProjectFileDirty();
     }
     renderClientSelect();
-    renderProjectClientListMenu();
+    await refreshBrowserProjectIndex(db);
     updateProjectSaveStatus('クライアント保存を削除しました｜保存先：'+currentClientProjectName(),'dirty');
     showToast('クライアント保存を削除しました','success');
   }catch(e){showToast('削除に失敗しました: '+e.message,'error');}
@@ -2343,7 +2540,7 @@ function setCurrentClientProjectNameForSave(name){
   if(typeof createOrSelectClientForNewProject==='function')createOrSelectClientForNewProject(clean);
   return true;
 }
-function askClientNameAndSaveBeforeSwitch(targetKey){
+async function askClientNameAndSaveBeforeSwitch(targetKey){
   const entered=prompt('クライアント名が未入力です。\n現在の内容を保存する場合は、保存先のクライアント名を入力してください。','');
   if(entered===null)return false;
   const clean=String(entered||'').trim();
@@ -2354,12 +2551,11 @@ function askClientNameAndSaveBeforeSwitch(targetKey){
     const overwrite=confirm('入力したクライアント名は、これから開こうとしている保存データと同じです。\n\nこのまま保存すると、開きたい保存データを現在の内容で上書きする可能性があります。\n\nOK：現在の内容で上書き保存してから開く\nキャンセル：保存せずに開く確認へ進む');
     if(!overwrite)return confirm('保存せずに選択したクライアントを開きますか？');
   }
-  saveProjectToLocal(true);
-  return true;
+  return saveProjectToLocal(true);
 }
-function confirmBeforeClientProjectSwitch(targetName,targetKey){
+async function confirmBeforeClientProjectSwitch(targetName,targetKey){
   clearTimeout(autoSaveTimer);
-  if(!currentProjectHasEditableContent())return true;
+  if(!hasProjectFileUnsavedChanges||!currentProjectHasEditableContent())return true;
   const currentKey=clientProjectStorageKey();
   const currentName=($('clientProjectNameInput')&&$('clientProjectNameInput').value.trim())||'';
   const targetLabel=targetName||'選択したクライアント';
@@ -2373,23 +2569,24 @@ function confirmBeforeClientProjectSwitch(targetName,targetKey){
   }
   if(hasProjectFileUnsavedChanges||isProjectAutoSaveEnabled()){
     const saveNow=confirm('「'+targetLabel+'」を開く前に、現在表示されている内容をお手軽保存しますか？\n\nOK：保存してから開く\nキャンセル：保存せずに切り替える確認へ進む');
-    if(saveNow){saveProjectToLocal(true);return true;}
+    if(saveNow)return saveProjectToLocal(true);
     return confirm('保存せずに「'+targetLabel+'」を開きますか？\n現在の表示内容が別クライアントに上書き保存されないよう、保存待ちの処理は止めてから切り替えます。');
   }
   return true;
 }
-function loadClientProjectFromStorage(key){
+async function loadClientProjectFromStorage(key){
   if(!key){showToast('開く保存データが見つかりません','error');return false;}
-  let raw='';
   let data=null;
   try{
-    raw=localStorage.getItem(key)||'';
-    if(!raw){showToast('保存データが見つかりません','error');renderProjectClientListMenu();return false;}
-    data=JSON.parse(raw);
+    data=await getBrowserProjectData(key);
+    if(!data){showToast('保存データが見つかりません','error');return false;}
     if(!data||data.app!=='richmenu-plus'||!Array.isArray(data.menus)||!data.menus.length)throw new Error('保存データの形式が正しくありません。');
   }catch(e){showToast('保存データを開けません: '+(e&&e.message?e.message:e),'error');return false;}
   const targetName=data.clientProjectName||readClientProjectIndex().find(item=>item&&item.key===key)?.name||'選択したクライアント';
-  if(!confirmBeforeClientProjectSwitch(targetName,key))return false;
+  if(!await confirmBeforeClientProjectSwitch(targetName,key))return false;
+  // 名前確認後に保存した場合は、確定した版を読み直す。
+  data=await getBrowserProjectData(key).catch(()=>null);
+  if(!data){showToast('保存データを再読み込みできませんでした','error');return false;}
   try{
     clearTimeout(autoSaveTimer);
     loadProjectData(data);
@@ -2415,12 +2612,14 @@ function loadClientProjectFromStorage(key){
     render();
     setTimeout(fitZoom,100);
 
-    const savedAt=data.savedAt||new Date().toISOString();
-    writeLocalProjectPointer(key,targetName,savedAt,data.browserSaveMode||'full');
-    updateClientProjectIndex(key,targetName,savedAt);
-    hasProjectFileUnsavedChanges=false;
+    activeBrowserProjectKey=key;
+    projectRevision++;
     markProjectFileSaved();
-    updateProjectSaveStatus('クライアントを開きました｜保存先：'+targetName,'saved');
+    updateProjectSaveStatus('読み込み済み · 画像 '+countEmbeddedProjectImages(data)+'枚','saved');
+    if(!browserStorageProblem){
+      getBrowserStorage().then(db=>browserStorageTransaction(db,'settings','readwrite',transaction=>
+        transaction.objectStore('settings').put(key,'lastProject'))).catch(()=>{});
+    }
     closeProjectClientMenu();
     showToast('「'+targetName+'」を開きました','success');
     return true;
@@ -2535,7 +2734,8 @@ function createMasterCardViewSwitch(){
 function renderProjectClientListMenu(){
   const panel=$('projectClientMenuPanel');
   if(!panel)return;
-  const list=readValidClientProjectIndex();
+  const query=$('clientManagerSearch')?.value||'';
+  const list=readClientProjectIndex();
   panel.innerHTML='';
   const drawer=document.createElement('div');
   drawer.className='client-manager-drawer';
@@ -2569,21 +2769,24 @@ function renderProjectClientListMenu(){
   const search=document.createElement('input');
   search.type='search';
   search.id='clientManagerSearch';
+  search.setAttribute('aria-label','クライアント名で検索');
   search.className='client-manager-search';
   search.placeholder='クライアント名で検索';
+  search.value=query;
   actions.appendChild(newProjectBtn);
   actions.appendChild(search);
   body.appendChild(actions);
   const note=document.createElement('div');
   note.className='client-manager-note';
-  note.textContent='クライアントごとに、このPCへ保存した作業データを開く・名前変更・削除できます。';
-  body.appendChild(note);
+  note.textContent=browserStorageProblem;
+  if(browserStorageProblem)body.appendChild(note);
+  body.appendChild(makeBrowserBackupActions());
   const listBox=document.createElement('div');
   listBox.className='client-manager-list';
   const browserTitle=document.createElement('div');
   browserTitle.id='masterBrowserListSectionTitle';
   browserTitle.className='master-card-section-title';
-  browserTitle.innerHTML='<span>ブラウザ保存データ</span><small>開く・名前変更・削除</small>';
+  browserTitle.innerHTML='<span>このブラウザの保存データ</span><small>'+list.length+'件</small>';
   body.appendChild(browserTitle);
   body.appendChild(listBox);
   drawer.appendChild(body);
@@ -2600,7 +2803,6 @@ function renderProjectClientListMenu(){
       return;
     }
     filtered.forEach(item=>{
-      const data=readClientProjectData(item);
       const card=document.createElement('div');
       card.className='client-manager-card';
       const info=document.createElement('div');
@@ -2610,10 +2812,11 @@ function renderProjectClientListMenu(){
       title.textContent=item.name||'未設定クライアント';
       const meta=document.createElement('div');
       meta.className='client-manager-meta';
-      meta.textContent=clientProjectDisplayTime(item.savedAt||data&&data.savedAt);
+      meta.textContent=clientProjectDisplayTime(item.savedAt);
       const state=document.createElement('div');
       state.className='client-manager-state';
-      state.textContent=clientProjectKindText(data);
+      state.textContent=clientProjectKindText(item);
+      state.classList.toggle('project-browser-warning',item.missingImages>0);
       info.append(title,meta,state);
       const buttons=document.createElement('div');
       buttons.className='client-manager-card-actions';
@@ -2627,6 +2830,7 @@ function renderProjectClientListMenu(){
       deleteBtn.type='button';deleteBtn.className='client-manager-delete-btn';deleteBtn.textContent='ブラウザ保存削除';
       deleteBtn.addEventListener('click',e=>{e.preventDefault();e.stopPropagation();deleteClientProjectStorage(item);});
       buttons.append(openBtn,renameBtn,deleteBtn);
+      renameBtn.disabled=deleteBtn.disabled=!!browserStorageProblem;
       card.append(info,buttons);
       listBox.appendChild(card);
     });
@@ -2818,9 +3022,9 @@ function blobToDataUrl(blob){
 async function prepareProjectJpegBackup(data){
   const files=[];
   const baseName=safeFileName(data.projectName||'リッチメニュー');
-  for(let index=0;index<menus.length;index++){
-    const menu=menus[index];
-    if(!menu||!menu.bgImageData)continue;
+  for(let index=0;index<data.menus.length;index++){
+    const menu=data.menus[index];
+    if(!menu.bgImageData)continue;
     const blob=await makeMenuJpegBlob(menu);
     const fileName=`${baseName}_${String(index+1).padStart(2,'0')}_${safeFileName(menu.name||menu.alias||('menu'+(index+1)))}.jpg`;
     if(data.menus[index]){
@@ -2848,10 +3052,7 @@ async function downloadProjectFile(){
     const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'});
     triggerDownload(blob,projectFileName());
     const imageCount=await downloadProjectImageFiles(imageFiles);
-    saveProjectToLocal(false);
-    markProjectFileSaved();
     const imageNote=imageCount?'（JPG画像 '+imageCount+'枚・JSON内にも格納）':'（画像なし）';
-    updateProjectSaveStatus('バックアップ保存済み'+imageNote+' '+formatSaveTime(data.savedAt)+'｜保存先：'+currentClientProjectName(),'saved');
     showToast('バックアップ保存しました'+imageNote,'success');
   }catch(e){showToast('バックアップ保存失敗: '+e.message,'error')}
 }
@@ -2924,9 +3125,9 @@ function finalizeReadProjectData(data,note){
   const imageCount=countEmbeddedProjectImages(data);
   loadProjectData(data);
   if(data.projectName&&$('projectFileName'))$('projectFileName').value=data.projectName;
-  saveProjectToLocal(false);
-  markProjectFileSaved();
-  updateProjectSaveStatus('JSON読み込み済み'+(note||((imageCount?'（画像反映あり）':'（画像なし）')))+' '+formatSaveTime(new Date())+'｜保存先：'+currentClientProjectName(),'saved');
+  activeBrowserProjectKey='';
+  markProjectFileDirty();
+  updateProjectSaveStatus('JSONを開きました。必要に応じてこのブラウザに保存してください。','dirty');
   showToast('JSONファイルを読み込みました'+(note||((imageCount?'（画像も反映）':'（画像なし）'))),'success');
 }
 let projectFileReadInProgress=false;
@@ -2934,9 +3135,10 @@ function readProjectFile(file){
   if(!file||projectFileReadInProgress)return;
   projectFileReadInProgress=true;
   const reader=new FileReader();
-  reader.onload=()=>{
+  reader.onload=async ()=>{
     try{
       const data=JSON.parse(reader.result);
+      if(data?.app===browserArchiveApp){await restoreBrowserBackup(data);return;}
       if(!confirm('現在の編集中データを、読み込んだプロジェクトで置き換えますか？'))return;
       if(needsExternalProjectImages(data)){
         // 旧版の「JSON＋別PNG」形式でも、メニューやエリア等は先に復元する。
@@ -2966,7 +3168,7 @@ function readProjectFile(file){
 
 // saveHistoryの後に変更状態を記録し、クライアント変更時・ページ離脱時の保存確認に備えます。
 const originalSaveHistory=saveHistory;
-saveHistory=function(){originalSaveHistory();markProjectFileDirty();scheduleAutoSave();};
+saveHistory=function(){originalSaveHistory();markProjectFileDirty();};
 
 if($('btnDownloadProject'))$('btnDownloadProject').addEventListener('click',downloadProjectFile);
 if($('btnLoadProjectFile'))$('btnLoadProjectFile').addEventListener('click',()=>$('projectFileInput').click());
@@ -2987,28 +3189,41 @@ function bindProjectFileInput(input){
 }
 bindProjectFileInput($('projectFileInput'));
 
-function initProject(){
-  const raw=readLocalProjectRaw();
-  if(raw){
+async function initProject(){
+  const startupRevision=projectRevision;
+  let data=null;
+  let key='';
+  try{
+    const db=await getBrowserStorage();
+    await refreshBrowserProjectIndex(db);
+    key=await browserStorageTransaction(db,'settings','readonly',transaction=>
+      browserStorageRequest(transaction.objectStore('settings').get('lastProject')));
+    if(key)data=await getBrowserProjectData(key);
+  }catch(error){
     try{
-      const data=JSON.parse(raw);
-      loadProjectData(data);
+      const legacy=readLegacyBrowserProjects();
+      browserProjectIndex=Array.from(legacy.projects,([key,data])=>browserProjectSummary(key,data));
+      key=legacy.lastKey;
+      data=legacy.projects.get(key)||null;
+    }catch(_){}
+  }
+  if(projectRevision===startupRevision){
+    if(data){
+      try{
+        loadProjectData(data);
+        activeBrowserProjectKey=key;
+        markProjectFileSaved();
+        updateProjectSaveStatus('読み込み済み · 画像 '+countEmbeddedProjectImages(data)+'枚','saved');
+      }catch(error){updateProjectSaveStatus('最後の作業を開けませんでした。保存一覧から開いてください。','error');}
+    }else{
       markProjectFileSaved();
-      const note=data.browserSaveMode==='compact-no-images'?'（画像なし）':'';
-      updateProjectSaveStatus('ブラウザ保存から復元済み'+note+' '+formatSaveTime(data.savedAt)+'｜保存先：'+currentClientProjectName(),'saved');
-      updateRightPanelTitles();
-      return;
-    }catch(e){
-      console.warn(e);
-      localStorage.removeItem(LOCAL_PROJECT_KEY);
+      updateProjectSaveStatus('未保存','dirty');
     }
   }
-  createMenu('メインメニュー');
-  clearHeaderStatus();
-  markProjectFileSaved();
+  if(browserStorageProblem)updateProjectSaveStatus(browserStorageProblem,'error');
   updateRightPanelTitles();
+  renderProjectClientListMenu();
 }
-
 function updateRightPanelTitles(){
   const m=currentMenu&&currentMenu();
   const title=$('richMenuAccordionTitle');
@@ -3049,13 +3264,12 @@ function setupClientProjectName(){
       const f=$('projectFileName');
       if(f&&!f.dataset.manualName)f.value=input.value.trim()?input.value.trim()+' リッチメニュー':'';
       if(typeof markProjectFileDirty==='function')markProjectFileDirty();
-      if(typeof scheduleAutoSave==='function')scheduleAutoSave();
     });
   }
   const f=$('projectFileName');
   if(f&&!f.dataset.boundManual){
     f.dataset.boundManual='1';
-    f.addEventListener('input',()=>{f.dataset.manualName='1';if(typeof markProjectFileDirty==='function')markProjectFileDirty();if(typeof scheduleAutoSave==='function')scheduleAutoSave();});
+    f.addEventListener('input',()=>{f.dataset.manualName='1';if(typeof markProjectFileDirty==='function')markProjectFileDirty();});
   }
 }
 
@@ -3202,6 +3416,9 @@ function setupRightThreeTabs(){
     backupBtn.style.width='100%';
     saveActionRow.appendChild(backupBtn);
     panes.line.appendChild(saveActionRow);
+    const status=createProjectSaveStatus();
+    status.classList.add('project-browser-inline-status');
+    panes.line.appendChild(status);
   }
   const mini=document.createElement('div');
   mini.className='line-mini-note';
@@ -3307,6 +3524,34 @@ function setupRightThreeTabs(){
 
 
 // クライアント名・保存ファイル名を右メニューカードの外、上部カードへ移動
+function setupProjectCardCollapse(card){
+  const head=card.querySelector('.project-meta-head');
+  const grid=card.querySelector('.project-meta-grid');
+  if(!head||!grid||$('btnToggleProjectCard'))return;
+  grid.id='projectCardDetails';
+  const toggle=document.createElement('button');
+  toggle.type='button';
+  toggle.id='btnToggleProjectCard';
+  toggle.className='btn btn-sm project-card-toggle';
+  toggle.setAttribute('aria-controls',grid.id);
+  head.appendChild(toggle);
+  const apply=collapsed=>{
+    if(collapsed)closeProjectClientMenu();
+    card.classList.toggle('project-card-collapsed',collapsed);
+    grid.inert=collapsed;
+    toggle.setAttribute('aria-expanded',String(!collapsed));
+    toggle.textContent=collapsed?'管理カードを開く':'右にしまう';
+  };
+  let collapsed=false;
+  try{collapsed=localStorage.getItem('richmenu_plus_project_card_collapsed')==='1';}catch(_){}
+  apply(collapsed);
+  toggle.addEventListener('click',()=>{
+    collapsed=!card.classList.contains('project-card-collapsed');
+    apply(collapsed);
+    try{localStorage.setItem('richmenu_plus_project_card_collapsed',collapsed?'1':'0');}catch(_){}
+  });
+}
+
 function setupProjectMetaCardAboveRightMenu(){
   const right=document.querySelector('.right');
   const tabCard=document.querySelector('.right-tab-card');
@@ -3315,6 +3560,7 @@ function setupProjectMetaCardAboveRightMenu(){
   if(existingMeta){
     // 既に管理カードがある場合も、右上メニューだけは確実に整える
     setupProjectClientMenu(existingMeta);
+    setupProjectCardCollapse(existingMeta);
     return;
   }
 
@@ -3348,6 +3594,7 @@ function setupProjectMetaCardAboveRightMenu(){
   meta.appendChild(grid);
   right.insertBefore(meta,tabCard);
   setupProjectClientMenu(meta);
+  setupProjectCardCollapse(meta);
 
   // 移動後に残る空の保存カードや展開ボタンは、操作導線を邪魔しないように削除
   const saveBlock=document.querySelector('.right-tab-pane[data-tab-pane="save"] .save-block');
@@ -3520,6 +3767,7 @@ cleanupOptimizationShells();
 scheduleRightCanvasSync();
 setupGridToggle();
 setupClientProjectName();
+createMenu('メインメニュー');
 initProject();
 setTimeout(()=>{fitZoom();updateRightPanelTitles();renderAreaList();renderUserList();scheduleRightCanvasSync();},100);
 
@@ -3812,6 +4060,7 @@ setTimeout(()=>{fitZoom();updateRightPanelTitles();renderAreaList();renderUserLi
     const msg='新しい作業を開始しますか？\n\n現在の作業内容は画面から消えます。\n必要な場合は先に保存してください。';
     if(hasWork && !confirm(msg))return;
     try{
+      activeBrowserProjectKey='';
       menus.length=0;
       currentMenuId=null;
       selectedAreaId=null;
@@ -3819,7 +4068,6 @@ setTimeout(()=>{fitZoom();updateRightPanelTitles();renderAreaList();renderUserLi
       if(expandedAreaIds && typeof expandedAreaIds.clear==='function')expandedAreaIds.clear();
       history=[];
       historyIndex=-1;
-      dragMoveState=null;
       mode='idle';
       drawStart=drawCurrent=dragOffset=resizeHandle=dragOriginal=null;
       const client=$('clientProjectNameInput');
@@ -3843,7 +4091,6 @@ setTimeout(()=>{fitZoom();updateRightPanelTitles();renderAreaList();renderUserLi
       if(clientSelect)clientSelect.value=currentClientId||'';
       if(typeof renderProjectClientListMenu==='function')renderProjectClientListMenu();
       if(typeof markProjectFileDirty==='function')markProjectFileDirty();
-      if(typeof saveProjectToLocal==='function')saveProjectToLocal(false);
       if(typeof updateProjectSaveStatus==='function'){
         updateProjectSaveStatus(newClientName?'新しい作業を開始しました｜クライアント名：'+newClientName:'新しい作業を開始しました。まだクライアント名は未設定です。','dirty');
       }
@@ -3890,7 +4137,6 @@ setTimeout(()=>{fitZoom();updateRightPanelTitles();renderAreaList();renderUserLi
     if(typeof applyProjectScopedTokenVisibility==='function')applyProjectScopedTokenVisibility();
     let actions=meta.querySelector(':scope > .project-meta-actions');
     if(actions && !actions.children.length)actions.remove();
-    if(typeof ensureProjectSaveStatusElement==='function')ensureProjectSaveStatusElement(meta);
     const oldNewBtn=$('btnProjectMetaNewProject');
     if(oldNewBtn)oldNewBtn.remove();
     const oldSaveBtn=$('btnProjectMetaSaveOverwrite');
@@ -6045,7 +6291,7 @@ function loadProject(req) {
     var menu=(typeof currentMenu==='function')?currentMenu():null;
     var size=(typeof getCanvasSize==='function')?getCanvasSize():{w:2500,h:1686};
     var areas=menu&&Array.isArray(menu.areas)?menu.areas:[];
-    var missingActions=areas.filter(function(a){return !(a&&a.action&&a.action.type&&String(a.action.value||'').trim());}).length;
+    var missingActions=areas.filter(function(area){var action=getAreaAction(area);return !action.type||!action.value;}).length;
     var token=(typeof getLineToken==='function')?getLineToken():((byId('lineTokenInput')&&byId('lineTokenInput').value)||'');
     var clientInput=byId('clientProjectNameInput');
     var fileInput=byId('projectFileName');
@@ -6286,9 +6532,6 @@ function loadProject(req) {
     var raw='';try{raw=localStorage.getItem(key)||''}catch(e){}
     var data=parseJson(raw);
     if(!projectLooksValid(data)){toast('復旧できる保存データが見つかりません','error');return false;}
-    if(typeof loadClientProjectFromStorage==='function' && key.indexOf(LOCAL_PROJECT_KEY+'::client::')===0){
-      return loadClientProjectFromStorage(key);
-    }
     if(typeof loadProjectData!=='function'){toast('読み込み処理が見つかりません','error');return false;}
     if(!confirm('現在の画面を、選択したブラウザ保存データで置き換えますか？'))return false;
     loadProjectData(data);
@@ -6299,7 +6542,9 @@ function loadProject(req) {
     if(typeof updateUploadBadge==='function')updateUploadBadge();
     if(typeof render==='function')render();
     setTimeout(function(){if(typeof fitZoom==='function')fitZoom();},100);
-    toast('ブラウザ保存から復旧しました','success');
+    activeBrowserProjectKey='';
+    markProjectFileDirty();
+    toast('旧保存データを開きました。必要に応じて保存してください。','success');
     return true;
   }
   function renderList(){
@@ -8484,6 +8729,7 @@ function loadProject(req) {
     cloud.type='button'; cloud.onclick=function(){click('btnCloudSave');};
     saveActions.append(local,json,cloud);
     save.appendChild(saveActions);
+    save.appendChild(createProjectSaveStatus());
     save.appendChild(make('div','v696-help-grid',
       '<div class="v696-help-item"><strong>このPCに保存</strong>普段の作業保存用。このブラウザ内に保存します。</div>'+
       '<div class="v696-help-item"><strong>JSONで保存</strong>バックアップ・別PC用。ファイルとして保存します。</div>'+
@@ -8706,5 +8952,30 @@ function loadProject(req) {
 })();
 </script>
 
+<style>
+  .project-browser-status{padding:8px 10px;border-radius:8px;background:#eef3f8;color:#334155;font-size:13px;line-height:1.45;overflow-wrap:anywhere}
+  .project-browser-status[data-state="saved"]{background:#eaf7ee;color:#166534}
+  .project-browser-status[data-state="error"]{background:#fff0f0;color:#991b1b}
+  .project-browser-status[data-state="dirty"]{background:#fff6df;color:#854d0e}
+  .project-browser-warning{color:#92540c!important}
+  .project-browser-backup{display:grid;gap:8px;padding:12px;border:1px solid #dae4ed;border-radius:10px;background:#f7fafc;margin-bottom:8px}
+  .project-browser-backup p{margin:0;font-size:13px;line-height:1.5;color:#42556a}
+  .project-browser-backup .button-row{display:flex;flex-wrap:wrap;gap:8px;margin:0}
+  .project-browser-inline-status{margin:0 0 8px}
+</style>
+<style>
+  #canvas{touch-action:none}
+  .canvas-wrap.image-drop-active{outline:2px dashed #2563eb;outline-offset:-4px;background:#eff6ff}
+  .menu-tabs .menu-duplicate{flex:none;background:#eef4ff;color:#1e3a8a;border-color:#bfdbfe;white-space:nowrap}
+  .project-card-toggle{flex:none;white-space:nowrap}
+  .project-meta-card.project-card-collapsed{width:max-content!important;max-width:100%!important;height:auto!important;min-height:0!important;justify-self:end;margin-left:auto!important}
+  .project-meta-card.project-card-collapsed > .project-meta-grid,
+  .project-meta-card.project-card-collapsed > .project-meta-head > h3{display:none!important}
+  .project-meta-card.project-card-collapsed > .project-meta-head{margin:0!important}
+  @media(min-width:761px){
+    .right-top-card-row:has(.project-card-collapsed){--project-card-h-final:44px}
+    .project-meta-card.project-card-collapsed{padding:4px!important}
+  }
+</style>
 </body>
 </html>
