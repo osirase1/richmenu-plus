@@ -2,6 +2,7 @@ const { requireAppAuth, sendJson } = require('./_auth');
 const { readJsonBody, getLineToken, requestLineApi, normalizeLineError } = require('./_line');
 
 module.exports = async function handler(req, res) {
+  res.setHeader('Cache-Control', 'no-store');
   if (req.method !== 'POST') {
     return sendJson(res, 405, { ok: false, error: 'POSTで送信してください。' });
   }
@@ -18,9 +19,9 @@ module.exports = async function handler(req, res) {
     let defaultMessage = 'Messaging APIで設定されたデフォルトリッチメニューはありません。';
 
     if (defaultResult.ok) {
-      defaultRichMenuId = defaultResult.data.richMenuId || null;
-      defaultStatus = defaultRichMenuId ? 'set' : 'not_set';
-      defaultMessage = defaultRichMenuId ? 'Messaging APIのデフォルトリッチメニューが設定されています。' : defaultMessage;
+      defaultRichMenuId = defaultResult.data?.richMenuId || null;
+      defaultStatus = defaultRichMenuId ? 'set' : 'error';
+      defaultMessage = defaultRichMenuId ? 'Messaging APIのデフォルトリッチメニューが設定されています。' : 'LINEから全員表示のメニューIDを読み取れませんでした。';
     } else if (defaultResult.status === 404) {
       defaultStatus = 'not_set';
     } else if (defaultResult.status === 403) {
@@ -38,9 +39,9 @@ module.exports = async function handler(req, res) {
     if (userId) {
       const userResult = await requestLineApi(`/v2/bot/user/${encodeURIComponent(userId)}/richmenu`, 'GET', token);
       if (userResult.ok) {
-        userRichMenuId = userResult.data.richMenuId || null;
-        userStatus = userRichMenuId ? 'linked' : 'not_linked';
-        userMessage = userRichMenuId ? 'このユーザーには個別リッチメニューがリンクされています。' : 'このユーザーに個別リッチメニューはリンクされていません。';
+        userRichMenuId = userResult.data?.richMenuId || null;
+        userStatus = userRichMenuId ? 'linked' : 'error';
+        userMessage = userRichMenuId ? 'このユーザーには個別リッチメニューがリンクされています。' : 'LINEから個別リンクのメニューIDを読み取れませんでした。';
       } else if (userResult.status === 404) {
         userStatus = 'not_linked';
         userMessage = 'このユーザーに個別リッチメニューはリンクされていません。';

@@ -1,5 +1,7 @@
 const { requireAppAuth, sendJson } = require('./_auth');
-const { getLineToken, requestLineApi, lineErrorMessage } = require('./_line');
+const { readJsonBody, getLineToken, requestLineApi, lineErrorMessage } = require('./_line');
+
+const { startRichMenuBatch } = require('./_richmenu-batch');
 
 module.exports = async function handler(req, res) {
   if (req.method !== 'POST') {
@@ -8,16 +10,21 @@ module.exports = async function handler(req, res) {
 
   try {
     requireAppAuth(req);
-    const token = getLineToken(req);
+    const body = await readJsonBody(req);
+    const token = getLineToken(req, { requireHeader: body.includeUserLinks === true });
     const result = await requestLineApi('/v2/bot/user/all/richmenu', 'DELETE', token);
-
-    if (result.ok) return sendJson(res, 200, { ok: true, cleared: true });
-    if (result.status === 404) {
-      return sendJson(res, 200, { ok: true, cleared: false, message: 'Messaging APIで設定されたデフォルトリッチメニューはありません。' });
+    if (!result.ok && result.status !== 404) {
+      return sendJson(res, result.status, { ok: false, error: lineErrorMessage(result.data?.message, result.status) });
     }
-
-    const message = (result.data && result.data.message) || result.text;
-    return sendJson(res, result.status, { ok: false, error: lineErrorMessage(message, result.status, 'デフォルト解除に失敗しました。') });
+    if (body.includeUserLinks !== true) return sendJson(res, 200, { ok: true, cleared: result.ok });
+    try {
+      const requestId = await startRichMenuBatch(token, [{ type: 'unlinkAll' }]);
+      return sendJson(res, 200, { ok: true, cleared: result.ok, requestId });
+    } catch (error) {
+      return sendJson(res, error.statusCode || 500, {
+        ok: false, error: 'Messaging APIの全員表示は解除しましたが、個別リンクの一括解除を開始できませんでした。' + error.message,
+      });
+    }
   } catch (error) {
     return sendJson(res, error.statusCode || 500, { ok: false, error: error.message || 'デフォルト解除に失敗しました。' });
   }

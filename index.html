@@ -271,7 +271,7 @@ body.auth-lock .main,body.auth-lock .header{filter:blur(2px);pointer-events:none
 <div class="form-group"><label>クライアント名</label><input type="text" id="clientNameInput" placeholder="例: A店舗"></div>
 <div class="button-row api-actions" style="margin-bottom:10px;"><button class="btn btn-sm btn-primary" id="btnSaveClientToken">このクライアントで保存</button><button class="btn btn-sm" id="btnDeleteClientToken">選択中を削除</button></div>
 <button class="btn btn-primary btn-block api-main-action" id="btnApiUpload" title="このブラウザ内に作業データを保存します。LINEには反映しません。">💾 お手軽保存</button>
-<label style="display:flex;align-items:center;gap:8px;margin:10px 0 8px;font-size:14px;"><input type="checkbox" id="autoSetDefault" checked style="width:auto;"> LINE反映後に自動で全員表示にする</label>
+<label style="display:flex;align-items:center;gap:8px;margin:10px 0 8px;font-size:14px;"><input type="checkbox" id="autoSetDefault" checked style="width:auto;"> このメニューを全員の初期表示にする</label>
 <div class="button-row api-actions">
 <button class="btn btn-block" id="btnSetDefault">🚀 LINEに反映</button>
 <button class="btn btn-danger btn-block" id="btnClearDefault">🛑 LINE表示を停止</button>
@@ -423,6 +423,7 @@ function duplicateCurrentMenu(){
 
   const {bgImage,...editable}=original;
   const copy=structuredClone(editable);
+  delete copy.linePreviousRichMenuIds;
   Object.assign(copy,{
     id:uid('m'),
     name:[...original.name].slice(0,295).join('')+'（コピー）',
@@ -1698,36 +1699,65 @@ function requireCurrentMenuForLine(){
   if(!m.bgImage&&!m.bgImageData)throw new Error('背景画像を設定してください。');
   return m;
 }
+async function waitForLineBatch(requestId){
+  for(let attempt=0;attempt<5;attempt++){
+    try{
+      const {phase}=await appApi('richmenu-batch-status',{requestId});
+      if(phase==='succeeded'||phase==='failed')return phase;
+    }catch(error){
+      if(attempt===4)throw error;
+    }
+    if(attempt<4)await wait(1200);
+  }
+  return 'ongoing';
+}
 async function uploadCurrentMenuToLine(){
   const m=requireCurrentMenuForLine();
   const plan=getLineAreaPlan(m);
   const richMenu=buildRichMenuJson(m,plan);
-  requireLineTokenInput();
-  setApiResult('LINEに反映中です...');
+  const token=getLineToken();
+  if(!token)throw new Error('画面でチャネルアクセストークンを入力してください。');
+  if(pendingLineStop?.token===token)throw new Error('LINE表示を停止する処理が進行中です。「LINE表示を停止」で結果を確認してください。');
   const image=makeUploadImageDataUrl(m);
   if(image.bytes>1024*1024)throw new Error('画像サイズが1MBを超えています。背景画像を軽くしてください。現在: '+formatBytes(image.bytes));
+  setApiResult('LINEに反映中です…');
   const data=await appApi('upload-richmenu',{
     richMenu,
     imageDataUrl:image.dataUrl,
     alias:(m.alias||'').trim(),
-    oldRichMenuId:m.richMenuId||''
+    oldRichMenuId:m.richMenuId||'',
+    previousRichMenuIds:m.linePreviousRichMenuIds,
+    setAsDefault:$('autoSetDefault')?.checked===true
   });
   m.richMenuId=data.richMenuId;
   m.uploadStatus='uploaded';
-  updateUploadBadge();
-  const summary='アクション設定済み '+richMenu.areas.length+'件を反映しました。'+
+  if(data.isDefault)menus.forEach(menu=>{menu.isDefault=menu===m;});
+  else m.isDefault=false;
+  m.linePreviousRichMenuIds=data.previousRichMenuIds||[];
+  if(currentMenu()===m)updateUploadBadge();
+  markProjectFileDirty();
+  await saveProjectToLocal(false);
+  const summary=(data.replaced?'画像とアクションを上書きしました。':'LINEに登録しました。')+
+    ' アクション設定済み '+richMenu.areas.length+'件。'+
     (plan.skipped.length?' 未設定 '+plan.skipped.length+'件は編集データに残しました。':'');
-  if($('autoSetDefault')&&$('autoSetDefault').checked){
-    await appApi('set-default-richmenu',{richMenuId:m.richMenuId});
-    m.isDefault=true;
-    setApiResult('✅ LINEに反映し、全員表示に設定しました。<br>'+summary+'<br>richMenuId: <code>'+escapeHtml(m.richMenuId)+'</code>','success');
-  }else{
-    m.isDefault=false;
-    setApiResult('✅ LINEに反映しました。<br>'+summary+'<br>richMenuId: <code>'+escapeHtml(m.richMenuId)+'</code>','success');
+  let message=data.warning||'';
+  if(data.requestId){
+    setApiResult('旧メニューの個別リンクを新しいメニューへ差し替え中です…');
+    try{
+      const phase=await waitForLineBatch(data.requestId);
+      if(phase==='succeeded'){
+        m.linePreviousRichMenuIds=[];
+        await saveProjectToLocal(false);
+      }else if(phase==='failed'){
+        message='個別リンクの一部を差し替えられませんでした。';
+      }else{
+        message='個別リンクの差し替えをLINEが処理中です。';
+      }
+    }catch(error){message='個別リンクの処理状況を確認できませんでした。'+error.message;}
   }
-  if(typeof markProjectFileDirty==='function')markProjectFileDirty();
-  if(typeof saveProjectToLocal==='function')saveProjectToLocal(false);
-  showToast('LINEに反映しました','success');
+  const icon=message?'⚠️ ':'✅ ';
+  setApiResult(icon+escapeHtml(summary+(message?' '+message:'')),message?'':'success');
+  showToast(message||summary,message?'':'success');
 }
 async function setCurrentMenuDefault(){
   const m=currentMenu();
@@ -1741,31 +1771,40 @@ async function setCurrentMenuDefault(){
   if(typeof saveProjectToLocal==='function')saveProjectToLocal(false);
   showToast('LINEに反映しました','success');
 }
+let pendingLineStop=null;
 async function clearDefaultRichMenu(){
-  requireLineTokenInput();
-  setApiResult('LINE表示を停止中です...');
-  const clearResult=await appApi('clear-default-richmenu',{});
-  // 個別リンクはデフォルト設定より優先されるため、登録済みの全ユーザーも解除する。
-  const userIds=Array.from(new Set(menus.flatMap(m=>Array.isArray(m.users)?m.users.map(u=>String(u.userId||'').trim()).filter(Boolean):[])));
-  const statusUserId=($('statusUserId')&&$('statusUserId').value.trim())||'';
-  if(statusUserId&&!userIds.includes(statusUserId))userIds.push(statusUserId);
-  let unlinkResult=null;
-  if(userIds.length){
-    unlinkResult=await appApi('unlink-users',{userIds});
-    if(unlinkResult.ngCount>0){
-      const failed=(unlinkResult.results||[]).filter(r=>!r.ok).map(r=>r.userId).slice(0,3);
-      throw new Error('全員表示は停止しましたが、個別リンクを解除できないユーザーが '+unlinkResult.ngCount+'件ありました。'+(failed.length?' 対象：'+failed.join('、'):''));
-    }
+  const token=getLineToken();
+  if(!token)throw new Error('画面でチャネルアクセストークンを入力してください。');
+  if(!pendingLineStop||pendingLineStop.token!==token){
+    if(!confirm('このLINEチャネルの全員表示と、リッチメニューの個別リンクをすべて解除します。LINEで切替ボタンを押した方の個別リンクも対象です。停止しますか？'))return;
+    setApiResult('LINE表示を停止中です…');
+    const {requestId}=await appApi('clear-default-richmenu',{includeUserLinks:true});
+    if(!requestId)throw new Error('個別リンクの解除受付を確認できませんでした。アプリとAPIが同じバージョンか確認してください。');
+    pendingLineStop={token,requestId};
   }
-  const verify=await appApi('get-richmenu-status',{userId:statusUserId||userIds[0]||''});
-  if(verify.defaultRichMenuId)throw new Error('LINE側の全員表示がまだ残っています。少し待ってから、もう一度「LINE表示を停止」を押してください。');
-  if((statusUserId||userIds.length)&&verify.userRichMenuId)throw new Error('確認対象ユーザーの個別リンクがまだ残っています。少し待ってから、もう一度お試しください。');
-  menus.forEach(m=>{m.isDefault=false;});
-  if(typeof markProjectFileDirty==='function')markProjectFileDirty();
-  if(typeof saveProjectToLocal==='function')saveProjectToLocal(false);
-  const defaultMsg=clearResult.cleared===false?'全員表示は設定されていませんでした。':'全員表示を停止しました。';
-  const userMsg=userIds.length?' 個別リンクも '+userIds.length+'件解除しました。':'';
-  setApiResult('✅ '+escapeHtml(defaultMsg+userMsg),'success');
+  setApiResult('個別リンクの解除を確認中です…');
+  const phase=await waitForLineBatch(pendingLineStop.requestId);
+  if(phase==='ongoing'){
+    setApiResult('LINEで個別リンクの解除を処理中です。「LINE表示を停止」をもう一度押すと、処理結果を確認できます。');
+    return;
+  }
+  if(phase==='failed'){
+    pendingLineStop=null;
+    throw new Error('LINEで個別リンクの一部を解除できませんでした。「LINE表示を停止」から再試行してください。');
+  }
+  const userId=$('statusUserId')?.value.trim()||'';
+  const verify=await appApi('get-richmenu-status',{userId});
+  pendingLineStop=null;
+  if(verify.defaultStatus!=='not_set'||verify.defaultRichMenuId){
+    throw new Error('LINE側の全員表示が解除されたことを確認できませんでした。'+(verify.defaultMessage||''));
+  }
+  if(userId&&(verify.userStatus!=='not_linked'||verify.userRichMenuId)){
+    throw new Error('確認用ユーザーの個別リンクが解除されたことを確認できませんでした。'+(verify.userMessage||''));
+  }
+  menus.forEach(menu=>{menu.isDefault=false;});
+  markProjectFileDirty();
+  await saveProjectToLocal(false);
+  setApiResult('✅ Messaging APIの全員表示と個別リンクを解除しました。','success');
   showToast('LINE表示を停止しました','success');
 }
 async function checkReflectStatus(mode){
@@ -1815,11 +1854,19 @@ function bindLineButton(id,handler){
   btn.addEventListener('click',async e=>{
     e.preventDefault();
     e.stopImmediatePropagation();
+    const pairedId={btnSetDefault:'btnClearDefault',btnClearDefault:'btnSetDefault'}[id];
+    const paired=pairedId?$(pairedId):null;
+    if(btn.disabled||paired?.disabled)return;
+    btn.disabled=true;
+    if(paired)paired.disabled=true;
     try{await handler();}
     catch(error){
       const msg=localizeErrorMessage(error,'LINE連携処理に失敗しました。入力内容を確認して、もう一度お試しください。');
       setApiResult('❌ '+escapeHtml(msg),'error');
       showToast(msg,'error');
+    }finally{
+      btn.disabled=false;
+      if(paired)paired.disabled=false;
     }
   });
 }
@@ -3411,7 +3458,7 @@ function setupScreenshotLikeLayout(){
         label.style.cssText='';
         label.innerHTML='';
         label.appendChild(auto);
-        label.appendChild(document.createTextNode(' LINE反映後に自動で全員表示にする'));
+        label.appendChild(document.createTextNode(' このメニューを全員の初期表示にする'));
         checkRow.appendChild(label);
       }
     }
@@ -3516,7 +3563,7 @@ function setupRightThreeTabs(){
   const mini=document.createElement('div');
   mini.className='line-mini-note';
   mini.style.whiteSpace='pre-line';
-  mini.textContent='LINEに反映を押した後に確認されたい場合は、LINEアプリを落としてください。\nまれに、反映されるのに、数分お時間がかかる時があります。\nそれでも反映されない時は、LINE表示を停止を押し、リッチメニューが消えてるかを確認後、再度LINEに反映を押してください。';
+  mini.textContent='「LINEに反映」で画像とアクションを更新します。個別リンクの差し替えには時間がかかることがあります。';
   panes.line.appendChild(mini);
   const auto=$('autoSetDefault');
   if(auto){
@@ -3979,9 +4026,7 @@ setTimeout(()=>{fitZoom();updateRightPanelTitles();renderAreaList();renderUserLi
   .right-tab-btn[data-tab-key="save"],.right-tab-pane[data-tab-pane="save"]{display:none!important;}
   .right-tab-body{padding:12px!important;}
   .right-tab-pane[data-tab-pane="line"] #panel-api > h3{display:none!important;}
-  #autoSetDefault,#autoSetDefault+*{display:none!important;}
-  #autoSetDefault{visibility:hidden!important;}
-  .right-tab-pane[data-tab-pane="line"] label:has(#autoSetDefault){display:none!important;}
+  .right-tab-pane[data-tab-pane="line"] label:has(#autoSetDefault){display:flex!important;align-items:center;gap:8px;font-size:13px;}
   .default-button-row:empty{display:none!important;}
   .default-clear-row{display:grid!important;grid-template-columns:1fr 1fr!important;gap:8px!important;margin:8px 0 12px!important;}
   .default-clear-row #btnSetDefault,.default-clear-row #btnClearDefault{display:block!important;width:100%!important;}
@@ -4111,7 +4156,7 @@ setTimeout(()=>{fitZoom();updateRightPanelTitles();renderAreaList();renderUserLi
       }
     }
     const mini=qs('.line-mini-note');
-    if(mini){mini.style.whiteSpace='pre-line';mini.textContent='LINEに反映を押した後に確認されたい場合は、LINEアプリを落としてください。\nまれに、反映されるのに、数分お時間がかかる時があります。\nそれでも反映されない時は、LINE表示を停止を押し、リッチメニューが消えてるかを確認後、再度LINEに反映を押してください。';}
+    if(mini){mini.style.whiteSpace='pre-line';mini.textContent='「LINEに反映」で画像とアクションを更新します。個別リンクの差し替えには時間がかかることがあります。';}
     const apiTitle=qs('#panel-api > h3');
     if(apiTitle)apiTitle.remove();
   }
@@ -4953,7 +4998,7 @@ setTimeout(()=>{fitZoom();updateRightPanelTitles();renderAreaList();renderUserLi
           '<li>JSONファイル読み込みから、保存した設定データを読み込めます。</li>'+
           '<li>保存管理（クライアント管理）のクライアントカードにある「ブラウザ保存削除」を押すと、そのクライアントのブラウザ内保存だけを削除できます。削除前に「はい、削除する / いいえ」の確認が出ます。</li>'+
           '<li>LINEに反映は、現在のリッチメニューをLINE上で全員表示する時に使います。</li>'+
-          '<li>LINE表示を停止は、LINE上の全員表示と、登録済みユーザーへの個別リンクをまとめて外す時に使います。</li>'+
+          '<li>「LINE表示を停止」は、このLINEチャネルのMessaging APIで設定された全員表示と個別リンクをまとめて解除します。</li>'+
         '</ol></div></details>'+ 
         '<details class="usage-accordion"><summary>⑤ 個別設定</summary><div class="usage-section-body"><ol>'+
           '<li>確認用ユーザーIDは、<a href="https://developers.line.biz/console/" target="_blank" rel="noopener">LINE Developers Console</a>で対象チャネルを開き、<a href="https://developers.line.biz/console/" target="_blank" rel="noopener">チャネル基本設定</a>タブの「あなたのユーザーID」で確認できます。Uから始まるIDをコピーして使います。</li>'+
@@ -4975,7 +5020,7 @@ setTimeout(()=>{fitZoom();updateRightPanelTitles();renderAreaList();renderUserLi
         '</ol></div></details>'+ 
         '<details class="usage-accordion"><summary>⑦ Q＆A・トラブル対応</summary><div class="usage-section-body">'+
           '<details class="usage-qa"><summary>LINEに反映したのに表示されない</summary><div class="usage-qa-body"><ul><li>チャネルアクセストークンが正しいか確認します。</li><li>画像サイズがLarge/Compactの範囲に合っているか確認します。</li><li>LINEに反映後、全員表示したい場合はLINEに反映ボタンと自動全員表示設定を確認します。</li><li>特定のユーザーだけ表示が違う場合は、個別リンク中のリッチメニューIDを確認します。</li></ul></div></details>'+
-          '<details class="usage-qa"><summary>LINE表示を停止したのに、まだ表示される</summary><div class="usage-qa-body"><ul><li>現在のLINE表示停止は、全員表示と登録済みユーザーの個別リンクをまとめて解除し、解除結果も確認します。</li><li>登録していない確認ユーザーにも個別リンクがある場合は、確認用ユーザーIDを入力してからLINE表示停止を押してください。</li><li>LINEアプリ側に表示が残る場合は、アプリを閉じて開き直してください。</li></ul></div></details>'+
+          '<details class="usage-qa"><summary>LINE表示を停止したのに、まだ表示される</summary><div class="usage-qa-body"><ul><li>個別リンクの一括解除が処理中の場合は、「LINE表示を停止」をもう一度押すと結果を確認できます。</li><li>LINE Official Account Managerで公開したリッチメニューが表示されている場合は、Manager側で公開を停止してください。</li><li>LINEアプリ側に表示が残る場合は、アプリを閉じて開き直してください。</li></ul></div></details>'+
           '<details class="usage-qa"><summary>リッチメニュー切替が動かない</summary><div class="usage-qa-body"><ul><li>切替先のエイリアスIDが設定されているか確認します。</li><li>エリア設定の「切替先エイリアス」と、切替先メニューのエイリアスIDが同じか確認します。</li><li>エイリアスIDを変更した場合は、切替元のエリア設定も更新してください。</li></ul></div></details>'+
           '<details class="usage-qa"><summary>JSONを読み込んだのに画像が出ない</summary><div class="usage-qa-body"><ul><li>現在のバックアップJSONには画像も含まれ、JSONだけで同じ設定を復元できます。</li><li>旧版で保存したJSONは画像が別PNGのため、画面の案内に従って対応するPNGも選択してください。</li></ul></div></details>'+
           '<details class="usage-qa"><summary>URLボタンが開かない</summary><div class="usage-qa-body"><ul><li>アクションタイプがURLになっているか確認します。</li><li>URLは https:// から入力してください。</li><li>エリア範囲が小さ過ぎないか、他のエリアと重なっていないか確認してください。</li></ul></div></details>'+
@@ -6385,7 +6430,7 @@ function loadProject(req) {
       skipped:plan.skipped.map(function(item){return item.label;}),
       unfinished:unfinished.map(function(item){return item.label;}),
       token:maskToken(token),
-      auto:auto&&auto.checked?'ON（反映後に全員表示）':'OFF（反映のみ）',
+      auto:auto&&auto.checked?'このメニューを全員の初期表示にする':'現在の初期表示を維持（同じメニューなら更新）',
       richMenuId:menu&&menu.richMenuId?menu.richMenuId:'未取得'
     };
   }

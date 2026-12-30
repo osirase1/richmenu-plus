@@ -1,5 +1,6 @@
 const { requireAppAuth, sendJson } = require('./_auth');
-const { readJsonBody, getLineToken, assertLineApi, lineErrorMessage } = require('./_line');
+const { readJsonBody, getLineToken, assertLineApi, requestLineApi, lineErrorMessage } = require('./_line');
+const { startRichMenuBatch } = require('./_richmenu-batch');
 const MAX_IMAGE_BYTES = 1024 * 1024;
 
 async function uploadRichMenuImage(richMenuId, imageBuffer, contentType, token) {
@@ -79,48 +80,86 @@ function validateRichMenu(richMenu, alias = '') {
   });
 }
 
+async function readLineMenu(path, token) {
+  const result = await requestLineApi(path, 'GET', token);
+  if (result.status === 404) return null;
+  if (!result.ok || !result.data?.richMenuId) {
+    const error = new Error(lineErrorMessage(result.data?.message, result.status >= 400 ? result.status : 502));
+    error.statusCode = result.status >= 400 ? result.status : 502;
+    throw error;
+  }
+  return result.data.richMenuId;
+}
+
 module.exports = async function handler(req, res) {
   if (req.method !== 'POST') {
     return sendJson(res, 405, { ok: false, error: 'POSTで送信してください。' });
   }
 
+  let token;
+  let createdRichMenuId = '';
+  let activationStarted = false;
   try {
     requireAppAuth(req);
-  } catch (error) {
-    return sendJson(res, error.statusCode || 401, { ok: false, error: error.message || '認証に失敗しました。' });
-  }
-
-  let createdRichMenuId = '';
-  try {
+    token = getLineToken(req, { requireHeader: true });
     const body = await readJsonBody(req, 6 * 1024 * 1024);
-    const token = getLineToken(req);
     const { richMenu, imageDataUrl, alias = '', oldRichMenuId = '' } = body;
 
     validateRichMenu(richMenu, alias);
     const image = parseImageDataUrl(imageDataUrl);
-
+    const aliasPath = '/v2/bot/richmenu/alias';
+    const aliasEntry = alias ? aliasPath + '/' + encodeURIComponent(alias) : '';
+    const defaultPath = '/v2/bot/user/all/richmenu';
+    const [aliasTarget, defaultId] = await Promise.all([
+      aliasEntry ? readLineMenu(aliasEntry, token) : null,
+      readLineMenu(defaultPath, token),
+    ]);
+    const rememberedIds = Array.isArray(body.previousRichMenuIds) ? body.previousRichMenuIds.slice(0, 20) : [];
+    const candidates = new Set([oldRichMenuId, ...rememberedIds].filter(id => typeof id === 'string' && id));
+    candidates.delete(aliasTarget);
+    const existingIds = await Promise.all(Array.from(candidates, id =>
+      readLineMenu('/v2/bot/richmenu/' + encodeURIComponent(id), token)));
+    const previousIds = new Set([aliasTarget, ...existingIds].filter(Boolean));
+    const setAsDefault = body.setAsDefault === true || previousIds.has(defaultId);
     const created = await assertLineApi('/v2/bot/richmenu', 'POST', token, richMenu);
-    createdRichMenuId = created.richMenuId;
-
+    createdRichMenuId = created?.richMenuId;
+    if (!createdRichMenuId) throw new Error('LINEから新しいリッチメニューIDを取得できませんでした。');
     await uploadRichMenuImage(createdRichMenuId, image.buffer, image.contentType, token);
 
-    if (alias) {
-      try { await assertLineApi(`/v2/bot/richmenu/alias/${encodeURIComponent(alias)}`, 'DELETE', token); }
-      catch (_) {}
-      await assertLineApi('/v2/bot/richmenu/alias', 'POST', token, { richMenuAliasId: alias, richMenuId: createdRichMenuId });
+    activationStarted = true;
+    if (aliasEntry) {
+      if (aliasTarget) {
+        await assertLineApi(aliasEntry, 'POST', token, { richMenuId: createdRichMenuId });
+      } else {
+        await assertLineApi(aliasPath, 'POST', token, { richMenuAliasId: alias, richMenuId: createdRichMenuId });
+      }
     }
-
-    if (oldRichMenuId && oldRichMenuId !== createdRichMenuId) {
-      try { await assertLineApi(`/v2/bot/richmenu/${encodeURIComponent(oldRichMenuId)}`, 'DELETE', token); }
-      catch (_) {}
+    if (setAsDefault) {
+      await assertLineApi(defaultPath + '/' + encodeURIComponent(createdRichMenuId), 'POST', token);
     }
-
-    return sendJson(res, 200, { ok: true, richMenuId: createdRichMenuId, alias: alias || null });
+    let requestId = '';
+    let warning = '';
+    if (previousIds.size) {
+      try {
+        requestId = await startRichMenuBatch(token, Array.from(previousIds, from => ({
+          type: 'link', from, to: createdRichMenuId,
+        })));
+      } catch (error) {
+        warning = 'メニューを更新しましたが、個別リンクの差し替えを開始できませんでした。' + error.message;
+      }
+    }
+    return sendJson(res, 200, {
+      ok: true, richMenuId: createdRichMenuId, alias: alias || null, isDefault: setAsDefault,
+      replaced: previousIds.size > 0, previousRichMenuIds: [...previousIds], requestId, warning,
+    });
   } catch (error) {
-    if (createdRichMenuId) {
-      try { await assertLineApi(`/v2/bot/richmenu/${encodeURIComponent(createdRichMenuId)}`, 'DELETE', getLineToken(req)); }
+    if (createdRichMenuId && !activationStarted) {
+      try { await assertLineApi('/v2/bot/richmenu/' + encodeURIComponent(createdRichMenuId), 'DELETE', token); }
       catch (_) {}
     }
-    return sendJson(res, error.statusCode || 500, { ok: false, error: error.message || 'アップロードに失敗しました。' });
+    const message = activationStarted
+      ? '新しいメニューを登録しましたが、切替先または全員表示の更新を確認できませんでした。' + error.message
+      : error.message || 'アップロードに失敗しました。';
+    return sendJson(res, error.statusCode || 500, { ok: false, error: message });
   }
 };

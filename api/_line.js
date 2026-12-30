@@ -17,8 +17,13 @@ function readJsonBody(req, maxBytes = 1024 * 1024) {
   });
 }
 
-function getLineToken(req) {
+function getLineToken(req, { requireHeader = false } = {}) {
   const fromHeader = String(req.headers['x-line-token'] || '').trim();
+  if (requireHeader && !fromHeader) {
+    const error = new Error('画面でLINEのチャネルアクセストークンを入力してください。');
+    error.statusCode = 401;
+    throw error;
+  }
   const token = fromHeader || process.env.LINE_CHANNEL_ACCESS_TOKEN;
   if (!token) {
     throw new Error('チャネルアクセストークンがありません。画面のLINEタブに入力するか、Vercelの環境変数 LINE_CHANNEL_ACCESS_TOKEN に設定してください。');
@@ -77,7 +82,7 @@ async function requestLineApi(path, method, token, body) {
   let data;
   try { data = text ? JSON.parse(text) : {}; }
   catch (_) { data = { message: text }; }
-  return { ok: response.ok, status: response.status, data, text };
+  return { ok: response.ok, status: response.status, data, text, requestId: response.headers.get('x-line-request-id') };
 }
 
 async function assertLineApi(path, method, token, body) {
