@@ -703,6 +703,19 @@ function switchTab(name){
   if(name==='users')renderUserList();
 }
 
+// Scroll the area list itself, not the surrounding page or canvas.
+function scrollAreaCardIntoView(areaId,align='nearest'){
+  const list=$('areaListContainer');
+  if(!list)return;
+  const card=Array.from(list.children).find(el=>el.dataset.areaId===String(areaId));
+  if(!card)return;
+  const bounds=list.getBoundingClientRect(), item=card.getBoundingClientRect();
+  let delta=0;
+  if(item.height>list.clientHeight||item.top<bounds.top)delta=item.top-bounds.top;
+  else if(item.bottom>bounds.bottom)delta=align==='center'
+    ?(item.top+item.bottom-bounds.top-bounds.bottom)/2:item.bottom-bounds.bottom;
+  if(Math.abs(delta)>1)list.scrollTo({top:list.scrollTop+delta,behavior:'smooth'});
+}
 function renderAreaList(){
   const box=$('areaListContainer');
   const m=currentMenu();
@@ -737,8 +750,7 @@ function renderAreaList(){
       renderAreaList();render();
       if(!wasExpanded){
         setTimeout(()=>{
-          const card=document.querySelector(`[data-area-id="${a.id}"]`);
-          if(card)card.scrollIntoView({behavior:'smooth',block:'nearest'});
+          scrollAreaCardIntoView(a.id);
         },30);
       }
     });
@@ -1299,8 +1311,7 @@ ctxMenu.querySelectorAll('.ctx-menu-item').forEach(item=>{
       selectedAreaId=a.id;
       renderAreaList();
       setTimeout(()=>{
-        const card=document.querySelector(`[data-area-id="${a.id}"]`);
-        if(card)card.scrollIntoView({behavior:'smooth',block:'center'})
+        scrollAreaCardIntoView(a.id,'center')
       },50)
     }
     hideCtxMenu()
@@ -9103,21 +9114,25 @@ body.right-operations-stowed #btnReopenOperations{display:flex!important}
  :root{--right-area-w:clamp(225px,18vw,306px);--right-side-w:clamp(270px,22vw,382px);--save-card-h-final:clamp(170px,25vh,236px)}
 }
 @media(max-width:1050px), (max-height:520px){
+ :root{--compact-canvas-h:clamp(140px,calc(100vh - 160px),650px)}
  html{height:auto!important;min-height:100%;overflow-y:auto!important}
  body{height:auto!important;min-height:100%;overflow:visible!important}
  .header{position:relative!important;height:auto!important;min-height:var(--header-h);display:flex!important;flex-wrap:wrap;justify-content:space-between!important;gap:6px}
  .header-title-wrap{position:static!important;height:auto!important;min-width:0!important;max-width:100%!important}
  .header-actions{position:static!important;transform:none!important;display:flex!important;flex-wrap:wrap;min-height:0!important;height:auto!important;padding:0!important;overflow:visible!important}
  .header-file-actions{min-height:0!important;height:auto!important;padding:0!important}
- .main{width:100%!important;height:auto!important;min-height:0!important;display:flex!important;flex-direction:column!important;align-items:stretch!important;overflow:visible!important}
+ .main{width:100%!important;height:auto!important;min-height:0!important;display:grid!important;grid-template-columns:minmax(0,1fr) minmax(0,clamp(148px,42vw,306px))!important;align-items:start!important;overflow:visible!important}
  .left{display:grid!important;grid-template-rows:44px auto auto!important;min-height:0!important;height:auto!important;max-height:none!important;overflow:visible!important}
- .canvas-wrap{grid-row:2!important;height:clamp(160px,55vh,650px)!important;min-height:0!important}
+ .canvas-wrap{grid-row:2!important;height:var(--compact-canvas-h)!important;min-height:0!important}
  .canvas-info{display:none!important}
  .canvas-save-operation-card{grid-row:3!important;height:auto!important;min-height:0!important;max-height:none!important;overflow:visible!important}
  .right{width:100%!important;height:auto!important;margin-top:0!important}
  .right-top-card-row,body.right-operations-stowed .right-top-card-row{grid-template-columns:minmax(0,1fr)!important;grid-template-rows:auto!important;height:auto!important}
  .area-main-block,.project-meta-card,.right-tab-card,body.right-operations-stowed .area-main-block{grid-column:1!important;grid-row:auto!important;width:100%!important;min-height:0!important;max-height:none!important}
- .area-main-block{height:clamp(200px,45vh,420px)!important}
+ /* Keep the editor beside the image, with its own vertical scroll for long lists. */
+ .area-main-block{height:calc(var(--compact-canvas-h) + 52px)!important;min-width:0!important}
+ .area-main-block #panel-areas,.area-main-block .area-list{min-height:0!important}
+ .area-main-block .area-list{overflow-y:auto!important}
  .project-meta-card{height:auto!important}
  .right-tab-card{height:460px!important}
  body.right-operations-stowed #btnReopenOperations{grid-column:1!important;grid-row:auto!important;writing-mode:horizontal-tb!important;width:100%!important;min-height:38px!important;height:auto!important}
@@ -9126,6 +9141,23 @@ body.right-operations-stowed #btnReopenOperations{display:flex!important}
  .canvas-save-operation-card{grid-template-columns:minmax(0,1fr)!important}
  #canvasSaveOperationCard .save-basic-settings-details{grid-column:1!important}
  .header h1{font-size:clamp(16px,4.5vw,22px)!important}
+ .main{gap:8px!important;padding:6px!important}
+ .area-main-block{padding:7px!important}
+ .area-main-head{height:auto!important;min-height:38px;gap:4px!important;padding-bottom:6px!important}
+ .area-main-head h3{font-size:13px!important}
+ .btn-add-area{min-width:0!important;padding-inline:6px!important;font-size:11px!important}
+ .area-header,.area-header-left{gap:4px!important}
+ .area-header{flex-wrap:wrap!important;padding:7px!important}
+ .area-header-left strong{max-width:none!important}
+ .area-body{padding:7px!important}
+ .area-body .form-row{grid-template-columns:repeat(2,minmax(0,1fr))!important}
+ .area-body .form-group{min-width:0!important}
+}
+@media(max-width:530px){
+ .area-main-head{grid-template-columns:minmax(0,1fr)!important}
+ .area-main-head .btn-add-area{width:100%}
+ .area-header-left{flex-basis:100%}
+ .area-body .form-row{grid-template-columns:minmax(0,1fr)!important}
 }
 </style>
 
