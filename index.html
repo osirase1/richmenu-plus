@@ -504,7 +504,7 @@ function loadCurrentMenu(){
 function applyCanvasSize(){
   const{w,h}=getCanvasSize();
   canvas.width=w;canvas.height=h;
-  applyZoom();
+  fitZoom();
   $('sizeInfo').textContent=`${w} × ${h} px`
 }
 function applyZoom(){
@@ -541,9 +541,28 @@ function renderGridOverlay(){
   for(let y=0;y<=h;y+=1000)addLine('h',y,y+'px');
   if(h%1000!==0)addLine('h',h,h+'px');
 }
+// Fit the drawing to the actual available space without changing LINE image coordinates.
 function fitZoom(){
-  zoom=0.26;
-  applyZoom()
+  const {w,h}=getCanvasSize();
+  const style=getComputedStyle(canvasScroll);
+  const pad=key=>parseFloat(style[key])||0;
+  const availableWidth=canvasScroll.clientWidth-pad('paddingLeft')-pad('paddingRight')-2;
+  const availableHeight=canvasScroll.clientHeight-pad('paddingTop')-pad('paddingBottom')-2;
+  if(availableWidth<=0||availableHeight<=0)return false;
+  zoom=Math.min(availableWidth/w,availableHeight/h,1);
+  applyZoom();
+  return true;
+}
+let canvasFitRaf=0;
+function scheduleCanvasFit(){
+  if(canvasFitRaf)return;
+  canvasFitRaf=requestAnimationFrame(()=>{canvasFitRaf=0;fitZoom();});
+}
+window.addEventListener('resize',scheduleCanvasFit,{passive:true});
+window.addEventListener('load',scheduleCanvasFit,{once:true});
+if(typeof ResizeObserver==='function'){
+  const canvasFitObserver=new ResizeObserver(scheduleCanvasFit);
+  canvasFitObserver.observe(canvasScroll);
 }
 function updateOverlay(){
   const m=currentMenu();
@@ -3735,6 +3754,7 @@ function scheduleRightCanvasSync(){
   rightCanvasSyncRaf=requestAnimationFrame(()=>{
     rightCanvasSyncRaf=0;
     syncRightMenuToCanvas();
+    scheduleCanvasFit();
   });
 }
 window.addEventListener('resize',scheduleRightCanvasSync,{passive:true});
@@ -3860,8 +3880,8 @@ setTimeout(()=>{fitZoom();updateRightPanelTitles();renderAreaList();renderUserLi
   .menu-tabs{grid-row:1!important;height:44px!important;min-height:44px!important;align-items:center!important;padding:0 4px 4px!important;}
   .canvas-wrap{grid-row:2!important;min-height:0!important;height:100%!important;padding:4px!important;overflow:hidden!important;}
   .canvas-info,.zoom-controls,#sizeInfo,#uploadStatus{display:none!important;visibility:hidden!important;height:0!important;margin:0!important;padding:0!important;}
-  .canvas-scroll{padding:4px 10px 10px 18px!important;justify-content:flex-start!important;align-items:flex-start!important;overflow:auto!important;}
-  .canvas-container{margin-left:240px!important;transform:none!important;}
+  .canvas-scroll{padding:42px 8px 8px!important;justify-content:center!important;align-items:center!important;overflow:hidden!important;}
+  .canvas-container{margin:0!important;transform:none!important;}
 
   .right{width:var(--right-w)!important;height:var(--work-h)!important;overflow:visible!important;}
   .right-top-card-row{
@@ -4051,7 +4071,6 @@ setTimeout(()=>{fitZoom();updateRightPanelTitles();renderAreaList();renderUserLi
 (function(){
   'use strict';
   const SAVE_CARD_ID='canvasSaveOperationCard';
-  const FIXED_ZOOM=0.32;
   const $=id=>document.getElementById(id);
   const qs=sel=>document.querySelector(sel);
   const qsa=sel=>Array.from(document.querySelectorAll(sel));
@@ -4413,22 +4432,8 @@ setTimeout(()=>{fitZoom();updateRightPanelTitles();renderAreaList();renderUserLi
     return card;
   }
 
-  function applyFixedZoom(force){
-    try{
-      let changed=!!force;
-      if(typeof zoom==='number' && Math.abs(zoom-FIXED_ZOOM)>0.001){zoom=FIXED_ZOOM;changed=true;}
-      if(typeof fitZoom==='function' && !window.__htmlSingleFixedFitZoom){
-        window.__htmlSingleFixedFitZoom=true;
-        window.fitZoom=function(){try{zoom=FIXED_ZOOM;if(typeof applyZoom==='function')applyZoom();if(typeof render==='function')render();}catch(e){}};
-        try{fitZoom=window.fitZoom;}catch(e){}
-      }
-      if(changed){if(typeof applyZoom==='function')applyZoom();if(typeof render==='function')render();}
-    }catch(e){}
-  }
-
-
   function boot(){
-    ensureLineUiText();normalizeProjectInfo();setupSaveCard();applyFixedZoom(true);document.body.classList.add('ui-ready');
+    ensureLineUiText();normalizeProjectInfo();setupSaveCard();document.body.classList.add('ui-ready');scheduleCanvasFit();
   }
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',boot,{once:true});else boot();
   window.addEventListener('load',()=>setTimeout(boot,160),{once:true,passive:true});
@@ -9088,6 +9093,41 @@ body.right-operations-stowed #btnReopenOperations{display:flex!important}
  window.addEventListener('load',()=>setTimeout(setup,200),{once:true});
 })();
 </script>
+
+
+<style id="responsiveCanvasFitStyle">
+/* Fit both dimensions; reserve the top strip for the usage button. */
+.canvas-scroll{padding:42px 8px 8px!important;justify-content:center!important;align-items:center!important;overflow:hidden!important}
+.canvas-container{margin:0!important;transform:none!important;flex:0 0 auto!important}
+@media(min-width:1051px) and (min-height:521px){
+ :root{--right-area-w:clamp(225px,18vw,306px);--right-side-w:clamp(270px,22vw,382px);--save-card-h-final:clamp(170px,25vh,236px)}
+}
+@media(max-width:1050px), (max-height:520px){
+ html{height:auto!important;min-height:100%;overflow-y:auto!important}
+ body{height:auto!important;min-height:100%;overflow:visible!important}
+ .header{position:relative!important;height:auto!important;min-height:var(--header-h);display:flex!important;flex-wrap:wrap;justify-content:space-between!important;gap:6px}
+ .header-title-wrap{position:static!important;height:auto!important;min-width:0!important;max-width:100%!important}
+ .header-actions{position:static!important;transform:none!important;display:flex!important;flex-wrap:wrap;min-height:0!important;height:auto!important;padding:0!important;overflow:visible!important}
+ .header-file-actions{min-height:0!important;height:auto!important;padding:0!important}
+ .main{width:100%!important;height:auto!important;min-height:0!important;display:flex!important;flex-direction:column!important;align-items:stretch!important;overflow:visible!important}
+ .left{display:grid!important;grid-template-rows:44px auto auto!important;min-height:0!important;height:auto!important;max-height:none!important;overflow:visible!important}
+ .canvas-wrap{grid-row:2!important;height:clamp(160px,55vh,650px)!important;min-height:0!important}
+ .canvas-info{display:none!important}
+ .canvas-save-operation-card{grid-row:3!important;height:auto!important;min-height:0!important;max-height:none!important;overflow:visible!important}
+ .right{width:100%!important;height:auto!important;margin-top:0!important}
+ .right-top-card-row,body.right-operations-stowed .right-top-card-row{grid-template-columns:minmax(0,1fr)!important;grid-template-rows:auto!important;height:auto!important}
+ .area-main-block,.project-meta-card,.right-tab-card,body.right-operations-stowed .area-main-block{grid-column:1!important;grid-row:auto!important;width:100%!important;min-height:0!important;max-height:none!important}
+ .area-main-block{height:clamp(200px,45vh,420px)!important}
+ .project-meta-card{height:auto!important}
+ .right-tab-card{height:460px!important}
+ body.right-operations-stowed #btnReopenOperations{grid-column:1!important;grid-row:auto!important;writing-mode:horizontal-tb!important;width:100%!important;min-height:38px!important;height:auto!important}
+}
+@media(max-width:760px){
+ .canvas-save-operation-card{grid-template-columns:minmax(0,1fr)!important}
+ #canvasSaveOperationCard .save-basic-settings-details{grid-column:1!important}
+ .header h1{font-size:clamp(16px,4.5vw,22px)!important}
+}
+</style>
 
 </body>
 </html>
